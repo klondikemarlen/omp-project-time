@@ -260,7 +260,7 @@ export class TimeLogLedger {
       recordLockCompromise,
     );
     let releaseLegacyJson: (() => Promise<void>) | undefined;
-    let operationFailed = false;
+    let outcome: { value: T } | { error: unknown };
 
     try {
       if (
@@ -273,29 +273,30 @@ export class TimeLogLedger {
         );
       }
       assertLockOwned();
-      return await operation(assertLockOwned);
+      outcome = { value: await operation(assertLockOwned) };
     } catch (error) {
-      operationFailed = true;
-      throw error;
-    } finally {
-      let releaseError: unknown;
-
-      try {
-        await releaseLegacyJson?.();
-      } catch (error) {
-        releaseError = error;
-      }
-      try {
-        await releaseDatabase();
-      } catch (error) {
-        releaseError ??= error;
-      }
-
-      // A compromised proper-lockfile handle cannot remove the lock path and
-      // may reject with ERELEASED. Prefer the actual ownership failure.
-      assertLockOwned();
-      if (!operationFailed && releaseError !== undefined) throw releaseError;
+      outcome = { error };
     }
+
+    try {
+      await releaseLegacyJson?.();
+    } catch (error) {
+      if ("value" in outcome) outcome = { error };
+    }
+
+    try {
+      await releaseDatabase();
+    } catch (error) {
+      if ("value" in outcome) outcome = { error };
+    }
+
+    // After ownership loss, cleanup can report ERELEASED instead of the cause.
+    assertLockOwned();
+    if ("error" in outcome) {
+      throw outcome.error;
+    }
+
+    return outcome.value;
   }
 
   private acquireLock(filePath: string, onCompromised: (error: Error) => void) {
