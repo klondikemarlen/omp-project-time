@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Recording waits for a brief SQLite write lock instead of immediately dropping the attempt. Longer contention still reports an error.
 - Losing the time-log lock now reports an error for the affected operation instead of terminating the OMP session.
 
 ## [9.7.0] - 2026-10-28
