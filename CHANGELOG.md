@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Losing the time-log lock now reports an error for the affected operation instead of terminating the OMP session.
+
+## [9.7.0] - 2026-10-28
+
 ### Added
 
 - Include local-day human-active and agent-turn durations, local midnight, idle rollover refresh, and the existing activity label in live snapshots while preserving separate lifetime totals.

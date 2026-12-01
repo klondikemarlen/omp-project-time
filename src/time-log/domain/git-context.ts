@@ -43,6 +43,8 @@ function isValidGitRefName(name: string): boolean {
     name.length > 0 &&
     !name.startsWith("/") &&
     !name.startsWith("-") &&
+    // git-check-ref-format forbids ASCII control bytes (including DEL) and space.
+    // eslint-disable-next-line no-control-regex
     !/[\x00-\x20\x7f~^:?*[\\]/u.test(name) &&
     !name.includes("..") &&
     !name.includes("@{") &&

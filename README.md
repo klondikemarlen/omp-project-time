@@ -143,6 +143,7 @@ Development and test tooling require Node.js 22.13 or newer. OMP continues to ho
 
 ```bash
 npm install
+npm run lint
 npm test
 npm run build
 npm pack --dry-run
