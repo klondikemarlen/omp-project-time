@@ -330,6 +330,9 @@ export class TimeLogLedger {
     const database = this.openDatabase();
 
     try {
+      // Wait inside SQLite rather than replaying a partially completed ledger operation.
+      // Bound the synchronous wait below the file lock's heartbeat interval.
+      database.exec("PRAGMA busy_timeout = 750");
       this.initializeDatabase(database);
       await this.migrateLegacyJson(database, assertLockOwned);
       assertLockOwned();
