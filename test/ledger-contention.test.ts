@@ -27,10 +27,11 @@ async function temporaryLedger(t: TestContext) {
   return { databasePath, ledger };
 }
 
-test("records the interval once when another SQLite writer releases its transaction", async (t) => {
+test("when a concurrent SQLite writer releases its transaction, records the interval once", async (t) => {
   // Arrange
   const { databasePath, ledger } = await temporaryLedger(t);
-  // Independent thread: it can release the transaction while DatabaseSync waits.
+
+  // SQLite's native wait uses wall time; a separate thread must release its lock.
   const writer = new Worker(
     `const { parentPort, workerData } = require('node:worker_threads');
      const { DatabaseSync } = require('node:sqlite');
@@ -51,7 +52,7 @@ test("records the interval once when another SQLite writer releases its transact
   assert.deepEqual(await ledger.entries(), [entry]);
 });
 
-test("reports sustained SQLite contention without persisting the failed interval", async (t) => {
+test("when SQLite contention outlasts the wait, rejects without persisting the interval", async (t) => {
   // Arrange
   const { databasePath, ledger } = await temporaryLedger(t);
   const writer = new DatabaseSync(databasePath);
