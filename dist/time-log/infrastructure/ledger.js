@@ -60,8 +60,8 @@ export class TimeLogLedger {
   }
 
   async recordAutomatic(input) {
-    return this.withLock(() =>
-      this.withDatabase((database) => {
+    return this.withLock((assertLockOwned) =>
+      this.withDatabase(assertLockOwned, (database) => {
         const existing = statement(
           database,
           "SELECT entry_json FROM entries WHERE id = ?",
@@ -79,8 +79,8 @@ export class TimeLogLedger {
   }
 
   async entries() {
-    return this.withLock(() =>
-      this.withDatabase((database) =>
+    return this.withLock((assertLockOwned) =>
+      this.withDatabase(assertLockOwned, (database) =>
         statement(database, "SELECT entry_json FROM entries ORDER BY rowid")
           .all()
           .map((row) => this.parseDatabaseEntry(row.entry_json)),
@@ -89,8 +89,8 @@ export class TimeLogLedger {
   }
 
   async entriesForSessionAndProject(sessionId, project) {
-    return this.withLock(() =>
-      this.withDatabase((database) =>
+    return this.withLock((assertLockOwned) =>
+      this.withDatabase(assertLockOwned, (database) =>
         statement(
           database,
           "SELECT entry_json FROM entries WHERE project = ? AND json_extract(entry_json, '$.sessionId') = ? ORDER BY rowid",
@@ -102,14 +102,14 @@ export class TimeLogLedger {
   }
 
   async storageBytes() {
-    return this.withLock(async () => this.storageBytesWithoutLock());
+    return this.withLock(() => this.storageBytesWithoutLock());
   }
 
   async pruneEntriesEndingAtOrBefore(cutoffAtMs, dryRun) {
     if (!Number.isFinite(cutoffAtMs)) {
       throw new Error("Time log prune cutoff must be a finite timestamp.");
     }
-    return this.withLock(async () => {
+    return this.withLock((assertLockOwned) => {
       if (dryRun) {
         const entries = this.readEntriesWithoutMigration();
         const matchingEntries = entries.filter(
@@ -121,7 +121,7 @@ export class TimeLogLedger {
           retainedEntryCount: entries.length,
         };
       }
-      return this.withDatabase((database) => {
+      return this.withDatabase(assertLockOwned, (database) => {
         const entries = statement(
           database,
           "SELECT entry_json FROM entries ORDER BY rowid",
@@ -181,37 +181,55 @@ export class TimeLogLedger {
     const parentPath = path.dirname(this.databasePath);
     await mkdir(parentPath, { recursive: true, mode: 0o700 });
     if (this.usesDefaultPath) await chmod(parentPath, 0o700);
-    const releaseDatabase = await this.acquireLock(this.databasePath);
+    let lockCompromise;
+    const recordLockCompromise = (error) => {
+      lockCompromise ??= error;
+    };
+    const assertLockOwned = () => {
+      if (lockCompromise !== undefined) {
+        throw lockCompromise;
+      }
+    };
+    const releaseDatabase = await this.acquireLock(
+      this.databasePath,
+      recordLockCompromise,
+    );
     let releaseLegacyJson;
-    let operationFailed = false;
+    let outcome;
     try {
       if (
         this.legacyJsonPath !== undefined &&
         existsSync(this.legacyJsonPath)
       ) {
-        releaseLegacyJson = await this.acquireLock(this.legacyJsonPath);
+        releaseLegacyJson = await this.acquireLock(
+          this.legacyJsonPath,
+          recordLockCompromise,
+        );
       }
-      return await operation();
+      assertLockOwned();
+      outcome = { value: await operation(assertLockOwned) };
     } catch (error) {
-      operationFailed = true;
-      throw error;
-    } finally {
-      let releaseError;
-      try {
-        await releaseLegacyJson?.();
-      } catch (error) {
-        releaseError = error;
-      }
-      try {
-        await releaseDatabase();
-      } catch (error) {
-        releaseError ??= error;
-      }
-      if (!operationFailed && releaseError !== undefined) throw releaseError;
+      outcome = { error };
     }
+    try {
+      await releaseLegacyJson?.();
+    } catch (error) {
+      if ("value" in outcome) outcome = { error };
+    }
+    try {
+      await releaseDatabase();
+    } catch (error) {
+      if ("value" in outcome) outcome = { error };
+    }
+    // After ownership loss, cleanup can report ERELEASED instead of the cause.
+    assertLockOwned();
+    if ("error" in outcome) {
+      throw outcome.error;
+    }
+    return outcome.value;
   }
 
-  acquireLock(filePath) {
+  acquireLock(filePath, onCompromised) {
     return lock(filePath, {
       realpath: false,
       stale: 5_000,
@@ -222,15 +240,26 @@ export class TimeLogLedger {
         minTimeout: 100,
         maxTimeout: 1_000,
       },
+      onCompromised: (cause) => {
+        const lockCompromise = Object.assign(
+          new Error(
+            `Project Time lock compromised (${path.basename(filePath)}): ${cause.message}`,
+            { cause },
+          ),
+          { code: "ECOMPROMISED" },
+        );
+        onCompromised(lockCompromise);
+      },
     });
   }
 
-  async withDatabase(operation) {
+  async withDatabase(assertLockOwned, operation) {
     const database = this.openDatabase();
     try {
       this.initializeDatabase(database);
-      await this.migrateLegacyJson(database);
-      return await operation(database);
+      await this.migrateLegacyJson(database, assertLockOwned);
+      assertLockOwned();
+      return operation(database);
     } finally {
       database.close();
     }
@@ -260,7 +289,7 @@ export class TimeLogLedger {
     ).run("schema_version", SCHEMA_VERSION);
   }
 
-  async migrateLegacyJson(database) {
+  async migrateLegacyJson(database, assertLockOwned) {
     if (
       this.legacyJsonPath === undefined ||
       this.metadataValue(database, LEGACY_JSON_MIGRATION) !== undefined
@@ -274,6 +303,7 @@ export class TimeLogLedger {
       if (isMissingFile(error)) return;
       throw error;
     }
+    assertLockOwned();
     const entries = this.parseLegacyEntries(content);
     this.transaction(database, () => {
       this.assertLegacyImportAllowed(database);

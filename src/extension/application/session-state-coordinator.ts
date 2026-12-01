@@ -5,7 +5,6 @@ import {
 } from "@/extension/session-state.js"
 import type { SessionEntryLike } from "@/extension/types.js"
 import {
-  emptyProjectTimeState,
   recordProjectTimePrompt,
   serializeProjectTimeState,
   setProjectTimeActivity,
