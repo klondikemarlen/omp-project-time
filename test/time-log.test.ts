@@ -7,10 +7,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 
 import { TimeLogLedger } from "../src/time-log/infrastructure/ledger.js";
-import type {
-  AutomaticTimeLogInput,
-  TimeLogEntry,
-} from "../src/time-log/domain/model.js";
+import type { TimeLogEntry } from "../src/time-log/domain/model.js";
 import { parseTimeLogEntry } from "../src/time-log/domain/parse-entry.js";
 import { createAutomaticTimeLogEntry } from "../src/time-log/domain/create-automatic-entry.js";
 import { recordAutomaticTimeLogEntry } from "../src/time-log/domain/record-automatic-entry.js";
@@ -107,28 +104,33 @@ function assertEntries(
   );
 }
 
-test("rejects legacy entries without a source kind", () => {
-  assert.equal(
-    parseTimeLogEntry({
-      id: "legacy-entry",
-      project: "Project A",
-      repositoryId: "repository-a",
-      startAtMs: start,
-      endAtMs: start + minute,
-      createdAtMs: start,
-      timesheet: {
-        projectId: "project-a",
-        projectName: "Project A",
-        categoryId: "development",
-        categoryLabel: "Development",
-      },
-    }),
-    undefined,
-  );
+test("when a legacy entry lacks a source kind, rejects the entry", () => {
+  // Arrange
+  const legacyEntry = {
+    id: "legacy-entry",
+    project: "Project A",
+    repositoryId: "repository-a",
+    startAtMs: start,
+    endAtMs: start + minute,
+    createdAtMs: start,
+    timesheet: {
+      projectId: "project-a",
+      projectName: "Project A",
+      categoryId: "development",
+      categoryLabel: "Development",
+    },
+  };
+
+  // Act
+  const entry = parseTimeLogEntry(legacyEntry);
+
+  // Assert
+  assert.equal(entry, undefined);
 });
 
-test("migrates automatic evidence while retaining the legacy JSON backup", async () => {
+test("when a legacy JSON backup exists, migrates automatic evidence while retaining the backup", async () => {
   await withLedger(async (ledger, _databasePath, legacyJsonPath) => {
+    // Arrange
     const humanEntry = {
       id: "human-entry",
       sourceKind: "human_active" as const,
@@ -156,7 +158,11 @@ test("migrates automatic evidence while retaining the legacy JSON backup", async
     });
     await writeFile(legacyJsonPath, legacyContent);
 
-    assertEntries(await ledger.entries(), [
+    // Act
+    const migratedEntries = await ledger.entries();
+
+    // Assert
+    assertEntries(migratedEntries, [
       {
         sourceKind: "human_active",
         project: "Project A",
@@ -178,8 +184,9 @@ test("migrates automatic evidence while retaining the legacy JSON backup", async
   });
 });
 
-test("does not partially import invalid legacy JSON", async () => {
+test("when a legacy entry is invalid, does not partially import invalid legacy JSON", async () => {
   await withLedger(async (ledger, _databasePath, legacyJsonPath) => {
+    // Arrange
     const humanEntry = {
       id: "human-entry",
       sourceKind: "human_active",
@@ -194,7 +201,11 @@ test("does not partially import invalid legacy JSON", async () => {
       JSON.stringify({ entries: [humanEntry, { id: "invalid-entry" }] }),
     );
 
-    await assert.rejects(ledger.entries(), /Time log state is invalid/);
+    // Act
+    const migration = ledger.entries();
+
+    // Assert
+    await assert.rejects(migration, /Time log state is invalid/);
     await writeFile(legacyJsonPath, JSON.stringify({ entries: [humanEntry] }));
 
     assertEntries(await ledger.entries(), [
@@ -209,52 +220,63 @@ test("does not partially import invalid legacy JSON", async () => {
   });
 });
 
-test("rejects entries with removed attribution", () => {
-  assert.equal(
-    parseTimeLogEntry({
-      id: "v5-entry",
-      sourceKind: "human_active",
-      project: "Project A",
-      repositoryId: "repository-a",
-      startAtMs: start,
-      endAtMs: start + minute,
-      createdAtMs: start,
-      attribution: {
-        projectId: "project-a",
-        projectName: "Project A",
-        categoryId: "development",
-        categoryLabel: "Development",
-      },
-    }),
-    undefined,
-  );
+test("when an entry uses removed attribution, rejects the entry", () => {
+  // Arrange
+  const legacyEntry = {
+    id: "v5-entry",
+    sourceKind: "human_active",
+    project: "Project A",
+    repositoryId: "repository-a",
+    startAtMs: start,
+    endAtMs: start + minute,
+    createdAtMs: start,
+    attribution: {
+      projectId: "project-a",
+      projectName: "Project A",
+      categoryId: "development",
+      categoryLabel: "Development",
+    },
+  };
+
+  // Act
+  const entry = parseTimeLogEntry(legacyEntry);
+
+  // Assert
+  assert.equal(entry, undefined);
 });
 
-test("rejects malformed remote identities in persisted entries", () => {
-  for (const repositoryIdentity of [
+test("when a persisted entry has a malformed remote identity, rejects the entry", () => {
+  // Arrange
+  const repositoryIdentities = [
     "https://github.com/acme/project-a.git",
     "github.com/acme/project-a?token=secret",
     "github.com/acme/project-a%3Ftoken=secret",
     "github.com/../secret",
     ".github.com/acme/project-a",
-  ]) {
-    assert.equal(
-      parseTimeLogEntry({
-        id: "raw-remote",
-        sourceKind: "human_active",
-        project: "Project A",
-        repositoryId: "repository-a",
-        repositoryIdentity,
-        startAtMs: start,
-        endAtMs: start + minute,
-        createdAtMs: start,
-      }),
-      undefined,
-    );
+  ];
+
+  // Act
+  const entries = repositoryIdentities.map((repositoryIdentity) =>
+    parseTimeLogEntry({
+      id: "raw-remote",
+      sourceKind: "human_active",
+      project: "Project A",
+      repositoryId: "repository-a",
+      repositoryIdentity,
+      startAtMs: start,
+      endAtMs: start + minute,
+      createdAtMs: start,
+    }),
+  );
+
+  // Assert
+  for (const entry of entries) {
+    assert.equal(entry, undefined);
   }
 });
 
-test("reads legacy entries, typed activity narratives, and work items", () => {
+test("when entries include legacy evidence, narratives, or work items, reads valid fields and rejects a blank narrative", () => {
+  // Arrange
   const entry = {
     id: "entry",
     sourceKind: "human_active" as const,
@@ -265,62 +287,59 @@ test("reads legacy entries, typed activity narratives, and work items", () => {
     createdAtMs: start,
   };
 
-  const unassignedEntry = { ...entry, workItemAttribution: "unassigned" };
-  assert.deepEqual(parseTimeLogEntry(entry), unassignedEntry);
-  assert.deepEqual(
-    parseTimeLogEntry({
-      ...entry,
-      narrative: {
-        text: "Review PR #84, Capture activity narratives for downstream worklogs: verify typed persistence, legacy-log compatibility, and interval-duration access.",
-        source: "generated",
-      },
-    }),
-    {
-      ...unassignedEntry,
-      narrative: {
-        text: "Review PR #84, Capture activity narratives for downstream worklogs: verify typed persistence, legacy-log compatibility, and interval-duration access.",
-        source: "generated",
-      },
-    },
-  );
-  assert.deepEqual(
-    parseTimeLogEntry({
-      ...entry,
-      narrative: {
-        text: "Prepared release notes for the activity report.",
-        source: "user_provided",
-      },
-    }),
-    {
-      ...unassignedEntry,
-      narrative: {
-        text: "Prepared release notes for the activity report.",
-        source: "user_provided",
-      },
-    },
-  );
+  const generatedNarrative = {
+    text: "Review PR #84, Capture activity narratives for downstream worklogs: verify typed persistence, legacy-log compatibility, and interval-duration access.",
+    source: "generated",
+  };
+  const providedNarrative = {
+    text: "Prepared release notes for the activity report.",
+    source: "user_provided",
+  };
   const workItem = {
     kind: "issue" as const,
     number: 99,
     repository: "github.com/acme/project-time",
     source: "user_provided" as const,
   };
-  assert.deepEqual(parseTimeLogEntry({ ...entry, workItem }), {
+
+  // Act
+  const parsedLegacyEntry = parseTimeLogEntry(entry);
+  const parsedGeneratedNarrativeEntry = parseTimeLogEntry({
+    ...entry,
+    narrative: generatedNarrative,
+  });
+  const parsedProvidedNarrativeEntry = parseTimeLogEntry({
+    ...entry,
+    narrative: providedNarrative,
+  });
+  const parsedWorkItemEntry = parseTimeLogEntry({ ...entry, workItem });
+  const parsedBlankNarrativeEntry = parseTimeLogEntry({
+    ...entry,
+    narrative: { text: " ", source: "user_provided" },
+  });
+
+  // Assert
+  const unassignedEntry = { ...entry, workItemAttribution: "unassigned" };
+  assert.deepEqual(parsedLegacyEntry, unassignedEntry);
+  assert.deepEqual(parsedGeneratedNarrativeEntry, {
+    ...unassignedEntry,
+    narrative: generatedNarrative,
+  });
+  assert.deepEqual(parsedProvidedNarrativeEntry, {
+    ...unassignedEntry,
+    narrative: providedNarrative,
+  });
+  assert.deepEqual(parsedWorkItemEntry, {
     ...entry,
     workItem,
     workItemAttribution: "legacy_unknown",
   });
-  assert.equal(
-    parseTimeLogEntry({
-      ...entry,
-      narrative: { text: " ", source: "user_provided" },
-    }),
-    undefined,
-  );
+  assert.equal(parsedBlankNarrativeEntry, undefined);
 });
 
-test("limits automatic human intervals to the settled attention duration", () => {
-  const entry = createAutomaticTimeLogEntry({
+test("when attention has only partly settled, limits the automatic human interval to the settled duration", () => {
+  // Arrange
+  const options: Parameters<typeof createAutomaticTimeLogEntry>[0] = {
     nowMs: 6 * minute,
     repository: {
       project: "Project A",
@@ -344,8 +363,12 @@ test("limits automatic human intervals to the settled attention duration", () =>
       lastSettledAtMs: 5 * minute,
       lastPromptAtMs: 0,
     },
-  });
+  };
 
+  // Act
+  const entry = createAutomaticTimeLogEntry(options);
+
+  // Assert
   assert.deepEqual(entry, {
     sourceKind: "human_active",
     project: "Project A",
@@ -359,8 +382,9 @@ test("limits automatic human intervals to the settled attention duration", () =>
   });
 });
 
-test("starts an activity-labelled human interval at its label change", () => {
-  const entry = createAutomaticTimeLogEntry({
+test("when an activity label changes, starts the automatic human interval at the label change", () => {
+  // Arrange
+  const options: Parameters<typeof createAutomaticTimeLogEntry>[0] = {
     nowMs: 4 * minute,
     repository: { project: "Project A", repositoryId: "repository-a" },
     sessionId: "session-a",
@@ -384,8 +408,12 @@ test("starts an activity-labelled human interval at its label change", () => {
       activeUntilMs: 5 * minute,
       lastSettledAtMs: 4 * minute,
     },
-  });
+  };
 
+  // Act
+  const entry = createAutomaticTimeLogEntry(options);
+
+  // Assert
   assert.deepEqual(entry, {
     sourceKind: "human_active",
     project: "Project A",
@@ -403,7 +431,8 @@ test("starts an activity-labelled human interval at its label change", () => {
   });
 });
 
-test("keeps an unlabelled, labelled, then cleared activity separate", () => {
+test("when an activity label is added and then cleared, keeps the three intervals separate", () => {
+  // Arrange
   const createEntry = (
     activeMilliseconds: number,
     nowMs: number,
@@ -438,11 +467,13 @@ test("keeps an unlabelled, labelled, then cleared activity separate", () => {
   ];
   const entries: TimeLogEntry[] = [];
 
+  // Act
   for (const input of inputs) {
     assert.ok(input);
     recordAutomaticTimeLogEntry(entries, input, start);
   }
 
+  // Assert
   assert.deepEqual(
     entries.map(({ activity, startAtMs, endAtMs }) => ({
       ...(activity === undefined ? {} : { activity }),
@@ -457,7 +488,8 @@ test("keeps an unlabelled, labelled, then cleared activity separate", () => {
   );
 });
 
-test("segments human evidence when work-item provenance changes", () => {
+test("when work-item provenance changes, segments human evidence", () => {
+  // Arrange
   const workItem = {
     kind: "issue" as const,
     number: 117,
@@ -471,6 +503,8 @@ test("segments human evidence when work-item provenance changes", () => {
     workItem,
   };
   const entries: TimeLogEntry[] = [];
+
+  // Act
   const explicit = createAutomaticTimeLogEntry({
     ...options,
     nowMs: minute,
@@ -512,6 +546,7 @@ test("segments human evidence when work-item provenance changes", () => {
   recordAutomaticTimeLogEntry(entries, explicit, start);
   recordAutomaticTimeLogEntry(entries, carriedForward, start);
 
+  // Assert
   assert.deepEqual(
     entries.map((entry) => ({
       startAtMs: entry.startAtMs,
@@ -533,8 +568,11 @@ test("segments human evidence when work-item provenance changes", () => {
   );
 });
 
-test("extends automatic entries by source key in the domain", () => {
+test("when an automatic interval extends under the same source key, updates the existing domain entry", () => {
+  // Arrange
   const entries: TimeLogEntry[] = [];
+
+  // Act
   const first = recordAutomaticTimeLogEntry(
     entries,
     {
@@ -561,6 +599,7 @@ test("extends automatic entries by source key in the domain", () => {
     start + minute,
   );
 
+  // Assert
   assert.equal(first.changed, true);
   assert.equal(extended.changed, true);
   assert.equal(extended.entry.id, first.entry.id);
@@ -576,13 +615,17 @@ test("extends automatic entries by source key in the domain", () => {
   ]);
 });
 
-test("suppresses automatic intervals deterministically by source key", async () => {
+test("when an automatic interval repeats its source key, suppresses the duplicate and keeps repository identity", async () => {
   await withLedger(async (ledger) => {
+    // Arrange
+    const sourceKey = "activity-2026-01-01T00:00:00Z";
+
+    // Act
     const first = await ledger.recordAutomatic({
       sourceKind: "human_active",
       project: "github.com/acme/alpha",
       repositoryId: "repo-alpha",
-      sourceKey: "activity-2026-01-01T00:00:00Z",
+      sourceKey,
       startAtMs: start,
       endAtMs: start + minute,
     });
@@ -591,11 +634,12 @@ test("suppresses automatic intervals deterministically by source key", async () 
       project: "github.com/acme/alpha",
       repositoryId: "repo-alpha",
       repositoryIdentity: "github.com/acme/alpha",
-      sourceKey: "activity-2026-01-01T00:00:00Z",
+      sourceKey,
       startAtMs: start,
       endAtMs: start + minute,
     });
 
+    // Assert
     assert.equal(replay.id, first.id);
     assertEntries(await ledger.entries(), [
       {
@@ -610,8 +654,12 @@ test("suppresses automatic intervals deterministically by source key", async () 
   });
 });
 
-test("keeps overlapping automatic intervals from separate repositories", async () => {
+test("when automatic intervals overlap across repositories, persists both without a summary file", async () => {
   await withLedger(async (ledger, databasePath) => {
+    // Arrange
+    const summaryPath = `${databasePath}.summary.json`;
+
+    // Act
     await ledger.recordAutomatic({
       sourceKind: "human_active",
       project: "github.com/acme/alpha",
@@ -647,14 +695,16 @@ test("keeps overlapping automatic intervals from separate repositories", async (
       },
     ];
 
+    // Assert
     assertEntries(entries, expected);
-    await assert.rejects(readFile(`${databasePath}.summary.json`, "utf8"));
+    await assert.rejects(readFile(summaryPath, "utf8"));
   });
 });
 
-test("rejects incomplete automatic identities and non-positive intervals", async () => {
+test("when automatic evidence has an incomplete identity, invalid metadata, or a non-positive interval, rejects it", async () => {
   await withLedger(async (ledger) => {
-    for (const input of [
+    // Arrange
+    const inputs = [
       {
         sourceKind: "human_active",
         project: " ",
@@ -705,17 +755,24 @@ test("rejects incomplete automatic identities and non-positive intervals", async
         startAtMs: start,
         endAtMs: start + minute,
       },
-    ] as const) {
-      await assert.rejects(() => ledger.recordAutomatic(input));
+    ] as const;
+
+    // Act
+    for (const input of inputs) {
+      const recording = ledger.recordAutomatic(input);
+
+      // Assert
+      await assert.rejects(recording);
     }
 
     assertEntries(await ledger.entries(), []);
   });
 });
 
-test("persists activity narratives with their agent evidence intervals", async () => {
+test("when agent evidence carries an activity narrative, persists it with the interval", async () => {
   await withLedger(async (ledger) => {
-    await ledger.recordAutomatic({
+    // Arrange
+    const input: Parameters<typeof ledger.recordAutomatic>[0] = {
       sourceKind: "agent_turn_elapsed",
       project: "github.com/acme/alpha",
       repositoryId: "repo-alpha",
@@ -727,9 +784,14 @@ test("persists activity narratives with their agent evidence intervals", async (
       },
       startAtMs: start,
       endAtMs: start + minute,
-    });
+    };
+
+    // Act
+    await ledger.recordAutomatic(input);
 
     const persisted = (await ledger.entries())[0];
+
+    // Assert
     assert.equal(persisted?.activity, "Code Review");
     assert.deepEqual(persisted?.narrative, {
       text: "Review PR #84: verify detailed worklog narratives remain attached to their source intervals.",
@@ -739,7 +801,8 @@ test("persists activity narratives with their agent evidence intervals", async (
   });
 });
 
-test("persists prompt narratives through the recorder", async () => {
+test("when a prompt carries an activity narrative, persists it through the recorder", async () => {
+  // Arrange
   const directory = await mkdtemp(
     path.join(tmpdir(), "time-log-recorder-test-"),
   );
@@ -751,6 +814,12 @@ test("persists prompt narratives through the recorder", async () => {
   const workItem = {
     kind: "pull_request" as const,
     number: 84,
+    repository: "github.com/acme/project-time",
+    source: "user_provided" as const,
+  };
+  const nextWorkItem = {
+    kind: "issue" as const,
+    number: 99,
     repository: "github.com/acme/project-time",
     source: "user_provided" as const,
   };
@@ -767,6 +836,8 @@ test("persists prompt narratives through the recorder", async () => {
     ]);
 
     const recorder = new AutomaticTimeLogRecorder(databasePath);
+
+    // Act
     recorder.recordPromptStart(
       "session",
       directory,
@@ -776,12 +847,6 @@ test("persists prompt narratives through the recorder", async () => {
       workItem,
     );
     recorder.recordAgentStart("session", start);
-    const nextWorkItem = {
-      kind: "issue" as const,
-      number: 99,
-      repository: "github.com/acme/project-time",
-      source: "user_provided" as const,
-    };
     recorder.recordActivityChange(
       "session",
       start + minute,
@@ -823,6 +888,8 @@ test("persists prompt narratives through the recorder", async () => {
     await recorder.flush("session", () => {});
 
     const entries = await recorder.entries();
+
+    // Assert
     assert.deepEqual(
       entries.map((entry) => entry.sourceKind),
       ["agent_turn_elapsed", "human_active", "agent_turn_elapsed"],
@@ -840,14 +907,18 @@ test("persists prompt narratives through the recorder", async () => {
   }
 });
 
-test("persists automatic intervals and their deduplication keys", async () => {
+test("when a ledger is reopened, preserves automatic intervals and their deduplication keys", async () => {
   await withLedger(async (ledger, databasePath, legacyJsonPath) => {
+    // Arrange
+    const sourceKey = "persisted-activity";
+
+    // Act
     const entry = await ledger.recordAutomatic({
       sourceKind: "human_active",
       project: "github.com/acme/alpha",
       repositoryId: "repo-alpha",
       repositoryIdentity: "github.com/acme/alpha",
-      sourceKey: "persisted-activity",
+      sourceKey,
       startAtMs: start + minute,
       endAtMs: start + 3 * minute,
     });
@@ -857,12 +928,10 @@ test("persists automatic intervals and their deduplication keys", async () => {
       project: "github.com/acme/alpha",
       repositoryId: "repo-alpha",
       repositoryIdentity: "github.com/acme/alpha",
-      sourceKey: "persisted-activity",
+      sourceKey,
       startAtMs: start + minute,
       endAtMs: start + 3 * minute,
     });
-
-    assert.equal(replay.id, entry.id);
 
     await reopenedLedger.recordAutomatic({
       sourceKind: "human_active",
@@ -873,6 +942,9 @@ test("persists automatic intervals and their deduplication keys", async () => {
       startAtMs: start + 4 * minute,
       endAtMs: start + 5 * minute,
     });
+
+    // Assert
+    assert.equal(replay.id, entry.id);
     assert.equal(
       (await readFile(databasePath)).subarray(0, 16).toString(),
       "SQLite format 3\u0000",
@@ -898,23 +970,29 @@ test("persists automatic intervals and their deduplication keys", async () => {
   });
 });
 
-test("writes automatic databases with owner-only permissions", async () => {
+test("when the ledger creates an automatic database, uses owner-only permissions", async () => {
   await withLedger(async (ledger, databasePath) => {
-    await ledger.recordAutomatic({
+    // Arrange
+    const input: Parameters<typeof ledger.recordAutomatic>[0] = {
       sourceKind: "human_active",
       project: "github.com/acme/alpha",
       repositoryId: "repo-alpha",
       sourceKey: "permission-check",
       startAtMs: start,
       endAtMs: start + minute,
-    });
+    };
 
+    // Act
+    await ledger.recordAutomatic(input);
+
+    // Assert
     assert.equal((await stat(databasePath)).mode & 0o777, 0o600);
   });
 });
 
-test("waits for another OMP window to release the time log lock", async () => {
+test("when another OMP window holds the time log lock, waits for it to release before recording", async () => {
   await withLedger(async (ledger, databasePath) => {
+    // Arrange
     const release = await lock(databasePath, { realpath: false });
     const releaseAfterContention = new Promise<void>((resolve) => {
       setTimeout(() => {
@@ -923,6 +1001,7 @@ test("waits for another OMP window to release the time log lock", async () => {
       }, 750);
     });
 
+    // Act
     try {
       await ledger.recordAutomatic({
         sourceKind: "human_active",
@@ -936,14 +1015,27 @@ test("waits for another OMP window to release the time log lock", async () => {
       await releaseAfterContention;
     }
 
-    assertEntries(await ledger.entries(), [
-      {
-        sourceKind: "human_active",
-        project: "github.com/acme/alpha",
-        repositoryId: "repo-alpha",
-        startAtMs: start,
-        endAtMs: start + minute,
-      },
-    ]);
+    // Assert
+    const entries = await ledger.entries();
+    assert.deepEqual(
+      entries.map(
+        ({ id, createdAtMs, workItemAttribution: _workItemAttribution, ...entry }) => ({
+          ...entry,
+          hasId: id !== "",
+          hasFiniteCreatedAtMs: Number.isFinite(createdAtMs),
+        }),
+      ),
+      [
+        {
+          sourceKind: "human_active",
+          project: "github.com/acme/alpha",
+          repositoryId: "repo-alpha",
+          startAtMs: start,
+          endAtMs: start + minute,
+          hasId: true,
+          hasFiniteCreatedAtMs: true,
+        },
+      ],
+    );
   });
 });
