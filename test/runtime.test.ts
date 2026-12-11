@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { ProjectTimeRuntime } from "../src/extension/runtime.js";
 import type {
   BeforeAgentStartHandler,
   CommandCompletion,
@@ -12,6 +11,8 @@ import type {
   ExtensionApi,
   ExtensionContext,
 } from "../src/extension/types.js";
+
+import { ProjectTimeRuntime } from "../src/extension/runtime.js";
 
 test("when viewing entries and statistics, shows bounded evidence and source-separated totals", async () => {
   // Arrange
@@ -22,7 +23,6 @@ test("when viewing entries and statistics, shows bounded evidence and source-sep
   const persistedNarratives: unknown[] = [];
   const persistedWorkItems: unknown[] = [];
   const persistedWorkItemAttributions: unknown[] = [];
-  const generatedPrompts: string[] = [];
   const coverageStart = new Date(2026, 0, 1).getTime();
   const now = new Date(2026, 0, 1, 12);
   const handlers: { beforeAgentStart?: BeforeAgentStartHandler } = {};
@@ -177,23 +177,10 @@ test("when viewing entries and statistics, shows bounded evidence and source-sep
       }),
     );
     new ProjectTimeRuntime(extensionApi, {
-      generateActivity: async (prompt) => {
-        generatedPrompts.push(prompt);
-        if (prompt === "initial failure") return {};
-        if (prompt === "invalid output") return { activity: "Review #84" };
-        if (prompt === "generator failure") throw new Error("unavailable");
-        return {
-          activity: "Code Review",
-          narrative: {
-            text: "Review PR #84, Capture activity narratives for downstream worklogs: verify typed persistence, legacy-log compatibility, and interval-duration access.",
-            source: "generated",
-          },
-        };
-      },
       timeLogPath: path.join(directory, "time-log.json"),
       now: () => now,
     }).register();
-    assert.deepEqual(completionValues, ["entries", "stats"]);
+    assert.deepEqual(completionValues, ["entries", "stats", "usage"]);
     assert.deepEqual(
       argumentCompletions?.("entries")?.map(({ value }) => value),
       ["entries"],
@@ -235,6 +222,11 @@ test("when viewing entries and statistics, shows bounded evidence and source-sep
       argumentCompletions?.("--project ")?.map(({ value }) => value),
       ['--project "Ice Fog Analytics"', "--project other", "--project wrap"],
     );
+
+    await handler("usage", context);
+    assert.match(notices.at(-1)?.message ?? "", /No enrichment attempts recorded/);
+    await handler("usage --project wrap", context);
+    assert.match(notices.at(-1)?.message ?? "", /Activity usage is global/);
 
     await handler("stats --project wrap", context);
     assert.match(
@@ -298,27 +290,23 @@ test("when viewing entries and statistics, shows bounded evidence and source-sep
       /Use --project NAME once at the end/,
     );
 
-    await handlers.beforeAgentStart({ prompt: "initial failure" }, context);
-    assert.deepEqual(generatedPrompts, ["initial failure"]);
+    await handlers.beforeAgentStart(
+      { prompt: "Inspect /synthetic/private/release-notes.txt." },
+      context,
+    );
     assert.equal(persistedActivities.at(-1), undefined);
+    assert.equal(persistedNarratives.at(-1), undefined);
     assert.equal(persistedWorkItemAttributions.at(-1), "unassigned");
 
     await handlers.beforeAgentStart(
       {
         prompt:
-          "Review PR #84: Capture activity narratives for downstream worklogs, including typed persistence, legacy-log compatibility, and interval-duration access.",
+          "Review PR #84 and check /synthetic/private/release-notes.txt for the intended behavior.",
       },
       context,
     );
-    assert.deepEqual(generatedPrompts, [
-      "initial failure",
-      "Review PR #84: Capture activity narratives for downstream worklogs, including typed persistence, legacy-log compatibility, and interval-duration access.",
-    ]);
-    assert.equal(persistedActivities.at(-1), "Code Review");
-    assert.deepEqual(persistedNarratives.at(-1), {
-      text: "Review PR #84, Capture activity narratives for downstream worklogs: verify typed persistence, legacy-log compatibility, and interval-duration access.",
-      source: "generated",
-    });
+    assert.equal(persistedActivities.at(-1), "PR 84");
+    assert.equal(persistedNarratives.at(-1), undefined);
     assert.equal(persistedWorkItemAttributions.at(-1), "explicit_prompt");
 
     await handlers.beforeAgentStart(
@@ -330,6 +318,7 @@ test("when viewing entries and statistics, shows bounded evidence and source-sep
       number: 84,
       source: "user_provided",
     });
+    assert.equal(persistedActivities.at(-1), "PR 84");
     assert.equal(persistedWorkItemAttributions.at(-1), "carried_forward");
 
     await handlers.beforeAgentStart({ prompt: "Review PR #85." }, context);
@@ -338,6 +327,7 @@ test("when viewing entries and statistics, shows bounded evidence and source-sep
       number: 85,
       source: "user_provided",
     });
+    assert.equal(persistedActivities.at(-1), "PR 85");
     assert.equal(persistedWorkItemAttributions.at(-1), "explicit_prompt");
 
     await handlers.beforeAgentStart(
@@ -345,23 +335,17 @@ test("when viewing entries and statistics, shows bounded evidence and source-sep
       context,
     );
     assert.equal(persistedWorkItems.at(-1), undefined);
+    assert.equal(persistedActivities.at(-1), undefined);
     assert.equal(persistedWorkItemAttributions.at(-1), "ambiguous");
-    const persistedStateCount = persistedActivities.length;
-    await handlers.beforeAgentStart({ prompt: "same activity" }, context);
-    assert.equal(persistedActivities.length, persistedStateCount + 2);
-    assert.equal(persistedActivities.at(-1), "Code Review");
+
+    await handlers.beforeAgentStart({ prompt: "Continue the work." }, context);
+    assert.equal(persistedActivities.at(-1), undefined);
     assert.equal(persistedWorkItemAttributions.at(-1), "unassigned");
-
-    await handlers.beforeAgentStart({ prompt: "invalid output" }, context);
-    assert.equal(persistedActivities.at(-1), undefined);
-
-    await handlers.beforeAgentStart({ prompt: "generator failure" }, context);
-    assert.equal(persistedActivities.at(-1), undefined);
 
     await handler("start", context);
     assert.match(
       notices.at(-1)?.message ?? "",
-      /Unknown Project Time command. Use entries or stats/,
+      /Unknown Project Time command. Use entries, stats, or usage/,
     );
   } finally {
     await rm(directory, { recursive: true, force: true });

@@ -1,6 +1,7 @@
 import path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 
+import { readActivityUsage } from "@/activity-usage/usage.js";
+import { activityUsageText } from "@/activity-usage/activity-usage-text.js";
 import { parseProjectTimeConfig } from "@/config/project-time-config.js";
 import { errorMessage } from "@/utils/error-message.js";
 import { MS_PER_SECOND } from "@/utils/time-constants.js";
@@ -8,6 +9,7 @@ import { loadProjectTimeConfig } from "@/config/loader/load-project-time-config.
 import type { ProjectTimeConfig } from "@/config/project-time-config.js";
 import { resolveGitRepository } from "@/infrastructure/git-repository.js";
 import { GitContextResolver } from "@/infrastructure/git-context.js";
+import { activityLabelForWorkItem } from "@/extension/activity-label-for-work-item.js";
 import { isTopLevelSession } from "@/extension/session-classification.js";
 import {
   defaultProjectTimeDataRoot,
@@ -18,8 +20,6 @@ import {
   type SessionUpdate,
 } from "@/extension/application/session-state-coordinator.js";
 import { AutomaticTimeLogRecorder } from "@/time-log/recorder.js";
-import { parseGeneratedActivityLabel } from "@/time-log/domain/activity.js";
-import { parseActivityNarrative } from "@/time-log/domain/narrative.js";
 import {
   resolveWorkItemAssociation,
   workItemKey,
@@ -35,14 +35,12 @@ import {
   projectDashboardText,
   statisticsText,
 } from "@/extension/status-presenter.js";
-import {
-  type ActivityGenerator,
-  type ConfigLoader,
-  type ExtensionApi,
-  type ExtensionContext,
-  type ExtensionOptions,
-  type GeneratedActivity,
-  type SessionEntryLike,
+import type {
+  ConfigLoader,
+  ExtensionApi,
+  ExtensionContext,
+  ExtensionOptions,
+  SessionEntryLike,
 } from "@/extension/types.js";
 
 type RefreshTimer = NodeJS.Timeout;
@@ -72,10 +70,12 @@ const PROJECT_TIME_COMMANDS = [
     label: "stats",
     description: "Inspect local Project Time evidence volume",
   },
+  {
+    value: "usage",
+    label: "usage",
+    description: "Inspect activity enrichment attempts and reported tokens",
+  },
 ] as const;
-
-// ponytail: leave 25 seconds for prompt persistence before OMP's 30-second handler deadline.
-const DEFAULT_ACTIVITY_GENERATION_TIMEOUT_MS = 5_000;
 
 const PROJECT_OPTION = {
   value: "--project",
@@ -245,11 +245,10 @@ function supportsProjectOption(tokens: readonly string[]): boolean {
 export class ProjectTimeRuntime {
   private readonly pi: ExtensionApi;
   private readonly loadConfig: ConfigLoader;
-  private readonly generateActivity: ActivityGenerator;
-  private readonly activityGenerationTimeoutMs: number;
   private readonly sessionStateCoordinator: SessionStateCoordinator;
   private readonly timeLogRecorder: AutomaticTimeLogRecorder;
   private readonly gitContextResolver: Pick<GitContextResolver, "resolve">;
+  private readonly usageDataRoot: string;
   private readonly usesDefaultDataRoot: boolean;
   private readonly prepareLocalData: () => Promise<void>;
   private readonly now: () => Date;
@@ -347,10 +346,9 @@ export class ProjectTimeRuntime {
     this.pi = pi;
     this.loadConfig = options.loadConfig ?? loadProjectTimeConfig;
     const dataRoot = defaultProjectTimeDataRoot();
-    this.generateActivity = options.generateActivity ?? (async () => ({}));
-    this.activityGenerationTimeoutMs =
-      options.activityGenerationTimeoutMs ??
-      DEFAULT_ACTIVITY_GENERATION_TIMEOUT_MS;
+    this.usageDataRoot = options.timeLogPath === undefined
+      ? dataRoot
+      : path.dirname(options.timeLogPath);
     this.now = options.now ?? (() => new Date());
     this.gitContextResolver =
       options.gitContextResolver ?? new GitContextResolver();
@@ -393,7 +391,7 @@ export class ProjectTimeRuntime {
     this.scheduleNextRefresh();
 
     this.pi.registerCommand("project-time", {
-      description: "Show Project Time status or export raw evidence",
+      description: "Inspect Project Time status, evidence, and enrichment usage",
       getArgumentCompletions: (prefix) =>
         this.projectTimeArgumentCompletions(prefix),
       handler: async (args, ctx) => {
@@ -735,9 +733,22 @@ export class ProjectTimeRuntime {
     }
 
     const { command, dateRange, project } = parsed;
+    if (command === "usage") {
+      if (project !== undefined) {
+        ctx.ui.notify("Activity usage is global; omit --project.", "error");
+        return;
+      }
+      try {
+        ctx.ui.notify(activityUsageText(readActivityUsage(this.usageDataRoot)), "info");
+      } catch (error) {
+        ctx.ui.notify(`Project Time usage error: ${errorMessage(error)}`, "error");
+      }
+      return;
+    }
+
     if (command !== "" && command !== "entries" && command !== "stats") {
       ctx.ui.notify(
-        "Unknown Project Time command. Use entries or stats.",
+        "Unknown Project Time command. Use entries, stats, or usage.",
         "error",
       );
       return;
@@ -911,7 +922,6 @@ export class ProjectTimeRuntime {
       notifyTimeLogError: (message: string) =>
         ctx.ui.notify(`Project Time log error: ${message}`, "error"),
     };
-    const generatedActivity = await this.resolveGeneratedActivity(prompt, ctx);
     const repository = await this.timeLogRecorder.repositoryFor(ctx.cwd);
     const git = await this.gitContextResolver.resolve(ctx.cwd, repository);
     if (!this.isCurrentSession(ctx, sessionId)) return;
@@ -934,12 +944,10 @@ export class ProjectTimeRuntime {
             workItemAttribution: git.workItemAttribution ?? "unassigned",
           }
         : explicitOrCarried;
-    const activity = parseGeneratedActivityLabel(generatedActivity.activity);
-    const narrative = parseActivityNarrative(generatedActivity.narrative);
+    const activity = activityLabelForWorkItem(workItem);
     const stateChanged =
       currentState.activity !== activity ||
-      currentState.narrative?.text !== narrative?.text ||
-      currentState.narrative?.source !== narrative?.source ||
+      currentState.narrative !== undefined ||
       workItemKey(currentState.workItem) !== workItemKey(workItem) ||
       currentState.workItemAttribution !== workItemAttribution ||
       !sameGitContext;
@@ -947,7 +955,7 @@ export class ProjectTimeRuntime {
       await this.sessionStateCoordinator.setActivity(
         update,
         activity,
-        narrative,
+        undefined,
         workItem,
         workItemAttribution,
         git.gitContext,
@@ -986,8 +994,8 @@ export class ProjectTimeRuntime {
     ) {
       return this.sessionStateCoordinator.setActivity(
         update,
-        current.activity,
-        current.narrative,
+        activityLabelForWorkItem(workItem),
+        undefined,
         workItem,
         attribution,
         git.gitContext,
@@ -995,35 +1003,6 @@ export class ProjectTimeRuntime {
     }
 
     return this.sessionStateCoordinator.settle(update);
-  }
-
-  private resolveGeneratedActivity(
-    prompt: string,
-    ctx: ExtensionContext,
-  ): Promise<GeneratedActivity> {
-    const activityContext = this.timeLogRecorder
-      .repositoryFor(ctx.cwd)
-      .then((repository) =>
-        repository === undefined
-          ? undefined
-          : {
-              project: repository.project,
-              ...(repository.repositoryIdentity === undefined
-                ? {}
-                : { repositoryIdentity: repository.repositoryIdentity }),
-            },
-      );
-    const timeoutController = new AbortController();
-    const generatedActivity = activityContext
-      .then((context) => this.generateActivity(prompt, ctx, context))
-      .catch(() => ({}));
-    const timeout = delay(this.activityGenerationTimeoutMs, undefined, {
-      signal: timeoutController.signal,
-    }).then(() => ({}));
-
-    return Promise.race([generatedActivity, timeout]).finally(() =>
-      timeoutController.abort(),
-    );
   }
 
   private async settleCurrentTurn(

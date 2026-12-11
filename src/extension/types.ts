@@ -1,6 +1,3 @@
-import type { Api, Model } from "@oh-my-pi/pi-ai"
-import type { ActivityNarrative } from "@/time-log/domain/narrative.js"
-
 import type { ProjectTimeConfig } from "@/config/project-time-config.js"
 import type { GitContextResolver } from "@/infrastructure/git-context.js"
 
@@ -32,22 +29,10 @@ export type UiLike = {
   theme: ThemeLike
 }
 
-type OmpModel = Model<Api>
-
-type OmpModelRegistry = {
-  getApiKey(model: OmpModel, sessionId: string): Promise<string | undefined>
-}
-
 export type ExtensionContext = {
   cwd: string
   ui: UiLike
   sessionManager: SessionManagerLike
-  model?: OmpModel
-  models?: {
-    current(): OmpModel | undefined
-    resolve(spec: string): OmpModel | undefined
-  }
-  modelRegistry?: OmpModelRegistry
 }
 
 export type CommandCompletion = {
@@ -129,24 +114,7 @@ export type ExtensionApi = {
 
 export type ConfigLoader = (cwd: string) => Promise<ProjectTimeConfig>
 
-export type GeneratedActivity = {
-  activity?: string
-  narrative?: ActivityNarrative
-}
-
-export type ActivityGenerationContext = {
-  project: string
-  repositoryIdentity?: string
-}
-
-export type ActivityGenerator = (
-  prompt: string,
-  ctx: ExtensionContext,
-  activityContext: ActivityGenerationContext | undefined,
-) => Promise<GeneratedActivity>
 export type ExtensionOptions = {
-  generateActivity?: ActivityGenerator
-  activityGenerationTimeoutMs?: number
   loadConfig?: ConfigLoader
   now?: () => Date
   prepareLocalData?: () => Promise<void>

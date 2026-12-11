@@ -7,7 +7,6 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 
 import { parseProjectTimeConfig } from "../src/config/project-time-config.js";
-import { ProjectTimeRuntime } from "../src/extension/runtime.js";
 import type {
   ExtensionApi,
   ExtensionContext,
@@ -16,6 +15,8 @@ import type {
 import { GitContextResolver } from "../src/infrastructure/git-context.js";
 import { TimeLogLedger } from "../src/time-log/infrastructure/ledger.js";
 import { loadPersistedProjectTimeState } from "../src/extension/session-state.js";
+
+import { ProjectTimeRuntime } from "../src/extension/runtime.js";
 
 async function createFixture(
   t: TestContext,
@@ -79,7 +80,6 @@ async function createFixture(
     timeLogPath: databasePath,
     loadConfig: async () =>
       parseProjectTimeConfig({ "Active Window Minutes": 1 }),
-    generateActivity: async () => ({ activity: "Code Review" }),
     gitContextResolver,
   }).register();
   let nowMs = 1_000_000;
@@ -132,6 +132,7 @@ test("when a branch changes during a run, both clocks retain separate immutable 
     sourceKind: entry.sourceKind,
     startAtMs: entry.startAtMs,
     endAtMs: entry.endAtMs,
+    activity: entry.activity,
     gitContext: { head: entry.gitContext?.head },
     ...(entry.workItem === undefined ? {} : { workItem: entry.workItem }),
     workItemAttribution: entry.workItemAttribution,
@@ -141,6 +142,7 @@ test("when a branch changes during a run, both clocks retain separate immutable 
       sourceKind: "human_active",
       startAtMs: 1_000_000,
       endAtMs: 1_040_000,
+      activity: undefined,
       gitContext: {
         head: { kind: "branch", name: "initial", source: "active_branch" },
       },
@@ -150,6 +152,7 @@ test("when a branch changes during a run, both clocks retain separate immutable 
       sourceKind: "agent_turn_elapsed",
       startAtMs: 1_000_000,
       endAtMs: 1_040_000,
+      activity: undefined,
       gitContext: {
         head: { kind: "branch", name: "initial", source: "active_branch" },
       },
@@ -159,6 +162,7 @@ test("when a branch changes during a run, both clocks retain separate immutable 
       sourceKind: "agent_turn_elapsed",
       startAtMs: 1_040_000,
       endAtMs: 1_080_000,
+      activity: "APP-42",
       gitContext: {
         head: {
           kind: "branch",
@@ -173,6 +177,7 @@ test("when a branch changes during a run, both clocks retain separate immutable 
       sourceKind: "human_active",
       startAtMs: 1_040_000,
       endAtMs: 1_060_000,
+      activity: "APP-42",
       gitContext: {
         head: {
           kind: "branch",
@@ -438,9 +443,10 @@ test("when ambiguous branch metadata gains a verified PR, a continuing run adopt
   );
   assert.deepEqual(
     agentEntries.map(
-      ({ startAtMs, endAtMs, workItem, workItemAttribution }) => ({
+      ({ startAtMs, endAtMs, activity, workItem, workItemAttribution }) => ({
         startAtMs,
         endAtMs,
+        activity,
         workItem,
         workItemAttribution,
       }),
@@ -449,12 +455,14 @@ test("when ambiguous branch metadata gains a verified PR, a continuing run adopt
       {
         startAtMs: 1_000_000,
         endAtMs: 1_020_000,
+        activity: undefined,
         workItem: undefined,
         workItemAttribution: "unassigned",
       },
       {
         startAtMs: 1_020_000,
         endAtMs: 1_030_000,
+        activity: "PR 73",
         workItem: {
           kind: "pull_request",
           number: 73,
