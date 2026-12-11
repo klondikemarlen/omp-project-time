@@ -16,6 +16,7 @@ An OMP user can see the current local Project Time state and export complete raw
 | `project-time entries`  | Writes the complete, unfiltered versioned JSON snapshot to standard output. Its only selector is `--project NAME`.                                                        |
 | `project-time stats`    | Writes a versioned statistics report with overall and per-project counts, source-separated observed durations, time bounds, and exact global `localStorageBytes`.         |
 | `project-time prune`    | Explicitly deletes completed local entries before a local-day boundary; `--dry-run` reports its impact without deleting evidence.                                         |
+| `project-time usage` and `/project-time usage` | Read local enrichment counters by operation, provider and model, independently of the time ledger. |
 | Settings                | `Active Window Minutes`, `Refresh Interval Seconds`, and `Status Label` are the only supported plugin settings.                                                           |
 
 The interactive preview clips cross-midnight intervals to its selected local dates and shows human and agent totals separately. Statistics intentionally report the same sources separately. The direct binary intentionally exports the complete persisted snapshot instead of applying interactive date filtering.
