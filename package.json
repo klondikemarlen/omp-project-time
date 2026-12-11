@@ -65,7 +65,7 @@
     }
   },
   "devDependencies": {
-    "@oh-my-pi/pi-ai": "^17.0.7",
+    "@oh-my-pi/pi-ai": "19.5.0",
     "@types/node": "^24.0.0",
     "@types/proper-lockfile": "^4.1.4",
     "esbuild": "^0.28.1",
