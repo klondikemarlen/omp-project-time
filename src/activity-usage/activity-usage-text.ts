@@ -5,7 +5,8 @@ export function activityUsageText(report: ActivityUsageReport): string {
     return "No enrichment attempts recorded. Passive time tracking does not call a model."
   }
 
-  const lines = [`Activity enrichment · ${report.totalAttempts} recorded attempts`]
+  const noun = report.totalAttempts === 1 ? "attempt" : "attempts"
+  const lines = [`Activity enrichment · ${report.totalAttempts} recorded ${noun}`]
   for (const { field, provider, model, outcomes, tokens } of report.groups) {
     lines.push(`${field} · ${provider}/${model} · ${outcomes.success} ok, ${outcomes.error} errors, ${outcomes.timeout} timeouts`)
     const metrics = Object.entries(tokens).map(([name, metric]) => {

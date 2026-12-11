@@ -52,7 +52,7 @@ async function managedStorageBytes(home: string): Promise<number> {
   return total
 }
 
-test("reading usage before any enrichment does not initialize time tracking", async () => {
+test("when reading usage before any enrichment, leaves time tracking uninitialized", async () => {
   // Arrange
   const home = await mkdtemp(path.join(tmpdir(), "project-time-cli-"))
 

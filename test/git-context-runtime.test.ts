@@ -103,6 +103,37 @@ async function createFixture(
   };
 }
 
+test("when observing initial Git context for a resumed session, retains historical activity and narrative", async (t) => {
+  // Arrange
+  const fixture = await createFixture(t);
+  fixture.sessionEntries.get("context-session")?.push({
+    type: "custom",
+    customType: "project-time.state",
+    data: {
+      promptCount: 1,
+      activeMilliseconds: 0,
+      activity: "Code Review",
+      narrative: {
+        text: "Compare the earlier review notes.",
+        source: "generated",
+      },
+    },
+  });
+
+  // Act
+  await fixture.emit("session_start");
+
+  // Assert
+  const state = loadPersistedProjectTimeState(
+    fixture.sessionEntries.get("context-session") ?? [],
+  );
+  assert.equal(state.activity, "Code Review");
+  assert.deepEqual(state.narrative, {
+    text: "Compare the earlier review notes.",
+    source: "generated",
+  });
+});
+
 test("when a branch changes during a run, both clocks retain separate immutable Git-context segments", async (t) => {
   // Arrange
   const fixture = await createFixture(t);

@@ -24,11 +24,14 @@ async function temporaryDataRoot(context: TestContext) {
   return dataRoot
 }
 
-test("reading activity usage does not create a store when there are no attempts", async (context) => {
+test("when no attempts have been recorded, reading usage does not create a store", async (context) => {
+  // Arrange
   const dataRoot = path.join(await temporaryDataRoot(context), "unused")
 
+  // Act
   const report = readActivityUsage(dataRoot)
 
+  // Assert
   assert.deepEqual(report, {
     format: "omp-project-time/activity-usage",
     version: 1,
@@ -38,7 +41,8 @@ test("reading activity usage does not create a store when there are no attempts"
   await assert.rejects(stat(dataRoot), { code: "ENOENT" })
 })
 
-test("counts attempts separately and preserves zero and unknown token usage per field and route", async (context) => {
+test("when fields and routes report different usage, counts each attempt and distinguishes zero from unknown", async (context) => {
+  // Arrange
   const dataRoot = await temporaryDataRoot(context)
   recordActivityAttempt(dataRoot, {
     ...remoteLabelAttempt,
@@ -62,8 +66,10 @@ test("counts attempts separately and preserves zero and unknown token usage per 
     usage: { input: 9 },
   })
 
+  // Act
   const report = readActivityUsage(dataRoot)
 
+  // Assert
   assert.equal(report.totalAttempts, 5)
   const [localLabel, remoteLabel, remoteNarrative] = report.groups
   assert.deepEqual(localLabel, {
@@ -97,7 +103,8 @@ test("counts attempts separately and preserves zero and unknown token usage per 
   assert.equal(remoteNarrative.tokens.output.reportedTotal, 34)
 })
 
-test("does not persist invalid identifiers, unallowlisted values, or invalid counters", async (context) => {
+test("when an attempt contains invalid identifiers or counters and extra fields, stores only safe usage data", async (context) => {
+  // Arrange
   const dataRoot = await temporaryDataRoot(context)
   const usageDatabasePath = path.join(dataRoot, "activity-usage.sqlite")
   const attempt = {
@@ -116,9 +123,11 @@ test("does not persist invalid identifiers, unallowlisted values, or invalid cou
     },
   }
 
+  // Act
   recordActivityAttempt(dataRoot, attempt)
-
   const [group] = readActivityUsage(dataRoot).groups
+
+  // Assert
   assert.equal(group.provider, "unknown")
   assert.equal(group.model, "unknown")
   for (const token of Object.values(group.tokens)) {
@@ -138,29 +147,38 @@ test("does not persist invalid identifiers, unallowlisted values, or invalid cou
   assert.equal((await stat(usageDatabasePath)).mode & 0o777, 0o600)
 })
 
-test("cannot write through a symlink to the evidence ledger and leaves accounting failure nonfatal", async (context) => {
+test("when the usage path links to the evidence ledger, refuses the write without throwing or changing the ledger", async (context) => {
+  // Arrange
   const dataRoot = await temporaryDataRoot(context)
   const ledgerPath = path.join(dataRoot, "time-log.sqlite")
   const usageDatabasePath = path.join(dataRoot, "activity-usage.sqlite")
   await writeFile(ledgerPath, "synthetic evidence ledger", { mode: 0o600 })
   await symlink(ledgerPath, usageDatabasePath)
 
+  // Act
   const recorded = recordActivityAttempt(dataRoot, remoteLabelAttempt)
 
+  // Assert
   assert.equal(recorded, false)
   assert.throws(() => readActivityUsage(dataRoot), /regular.*SQLite file/)
   assert.equal(await readFile(ledgerPath, "utf8"), "synthetic evidence ledger")
 })
 
-test("reports an unreadable usage database as an error rather than an empty tally", async (context) => {
+test("when the usage database is unreadable, reports an error rather than an empty tally", async (context) => {
+  // Arrange
   const dataRoot = await temporaryDataRoot(context)
   const usageDatabasePath = path.join(dataRoot, "activity-usage.sqlite")
   await writeFile(usageDatabasePath, "not an SQLite database", { mode: 0o600 })
 
-  assert.throws(() => readActivityUsage(dataRoot), /file is not a database/)
+  // Act
+  const readReport = () => readActivityUsage(dataRoot)
+
+  // Assert
+  assert.throws(readReport, /file is not a database/)
 })
 
-test("preserves billed attempts from concurrent processes creating and updating the store", async (context) => {
+test("when processes create and update the store concurrently, retains every billed attempt", async (context) => {
+  // Arrange
   const dataRoot = await temporaryDataRoot(context)
   const usageModule = new URL("../src/activity-usage/usage.ts", import.meta.url).href
   const childScript = `
@@ -176,12 +194,14 @@ test("preserves billed attempts from concurrent processes creating and updating 
   `
   const command = ["--import", "tsx", "--input-type=module", "-e", childScript, dataRoot]
 
+  // Act
   await Promise.all([
     execFile(process.execPath, [...command, "2"]),
     execFile(process.execPath, [...command, "7"]),
   ])
-
   const report = readActivityUsage(dataRoot)
+
+  // Assert
   assert.equal(report.totalAttempts, 24)
   assert.equal(report.groups[0].outcomes.error, 24)
   assert.deepEqual(report.groups[0].tokens.input, {

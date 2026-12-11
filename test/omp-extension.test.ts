@@ -41,7 +41,7 @@ const unavailableProviders = [
 ];
 
 for (const provider of unavailableProviders) {
-  test(`tracks the same labeled intervals without consulting providers when ${provider.scenario}`, async (t) => {
+  test(`when ${provider.scenario}, tracks labeled intervals without consulting providers`, async (t) => {
     // Arrange
     let nowMs = 1_000_000;
     t.mock.method(Date, "now", () => nowMs);

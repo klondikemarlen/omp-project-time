@@ -986,23 +986,31 @@ export class ProjectTimeRuntime {
     const attribution = refreshAssociation
       ? (git.workItemAttribution ?? "unassigned")
       : current.workItemAttribution;
+    const workItemChanged = workItemKey(current.workItem) !== workItemKey(workItem);
 
     if (
-      contextChanged ||
-      workItemKey(current.workItem) !== workItemKey(workItem) ||
-      current.workItemAttribution !== attribution
+      !contextChanged &&
+      !workItemChanged &&
+      current.workItemAttribution === attribution
     ) {
-      return this.sessionStateCoordinator.setActivity(
-        update,
-        activityLabelForWorkItem(workItem),
-        undefined,
-        workItem,
-        attribution,
-        git.gitContext,
-      );
+      return this.sessionStateCoordinator.settle(update);
     }
 
-    return this.sessionStateCoordinator.settle(update);
+    let activity = current.activity;
+    let narrative = current.narrative;
+    if (workItemChanged || (contextChanged && current.gitContext !== undefined)) {
+      activity = activityLabelForWorkItem(workItem);
+      narrative = undefined;
+    }
+
+    return this.sessionStateCoordinator.setActivity(
+      update,
+      activity,
+      narrative,
+      workItem,
+      attribution,
+      git.gitContext,
+    );
   }
 
   private async settleCurrentTurn(
