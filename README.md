@@ -18,8 +18,7 @@ Maintainer reference material is in the [Project Time knowledge base](docs/READM
 - Only top-level sessions are tracked. Subagents and artifacts do not produce entries.
 - A real user prompt keeps the human-active timer alive for `Active Window Minutes`; refreshes do not create activity.
 - Automatic entries include their source kind, top-level session, sanitized project label, one-way repository hash, interval bounds, and a coarse activity label, but never a working-directory path. When `origin` resolves, entries also retain a normalized lowercase `host/path` repository identity without a protocol, credential, raw URL, or local filesystem path.
-- Before each top-level turn, OMP's configured title model generates the compact status label, while the active model generates a detailed, source-grounded worklog narrative from the current prompt. Labels remain limited to 48 letters or numbers separated by single spaces or hyphens. Narratives retain relevant work-item identifiers, titles, components, and files; the generator is instructed to omit credentials and personal data. If generation produces no valid label, it retains the previous label or uses `General Work`; a missing narrative remains absent.
-- Narrative completion runs inside OMP's Bun host; Node remains the development and test runtime.
+- Passive tracking never calls a local or remote model. A resolved work item supplies the activity label (for example `Issue 134`, `PR 84`, or `APP-42`). Without one, the activity is unspecified. New prompts do not generate narratives; previously recorded narratives remain readable.
 - Concurrent repositories retain their full independent automatic intervals. Totals can exceed the OMP-active union; that is recorded evidence, not an error.
 - Prompt activity does not claim literal desk time or billable duration. Project Time has no manual timer and never writes external time-entry data.
 - AI intervals start at `agent_start` and close on terminal `agent_end`, not the first `turn_end`. Cancellation closes on its observed terminal event; shutdown or a completed session switch closes an unfinished interval at that boundary. Missing terminal observations are unknown, not extrapolated to export time. Versions before 9.4.2 can omit later turns; upgrading does not repair historical evidence or certify elapsed time as productive or billable.
@@ -78,11 +77,13 @@ OMP symlinks local installs and watches them for changes. Restart OMP or run `/r
 /project-time
 /project-time entries [today|yesterday|YYYY-MM-DD|FROM..TO] [--project NAME]
 /project-time stats [--project NAME]
+/project-time usage
 /project-time entries today --project wrap
 /project-time entries 2026-08-19..2026-08-20
 /project-time --project wrap
 project-time entries [--project NAME]
 project-time stats [--project NAME]
+project-time usage
 project-time prune --before YYYY-MM-DD [--dry-run]
 ```
 
@@ -95,6 +96,8 @@ The installed `project-time entries [--project NAME]` binary writes the complete
 `project-time prune --before YYYY-MM-DD [--dry-run]` removes entries that ended at or before the beginning of the specified local date. Intervals crossing that boundary remain intact. `--dry-run` reports the matching, deleted, and retained counts without deleting evidence; omit it only after reviewing the result. Pruning is irreversible and has no archive or undo command.
 
 `--project NAME` selects an exact persisted Project Time project label. It may follow the live dashboard, `entries`, or `stats`, for example `/project-time entries today --project wrap`. Quote labels containing spaces, such as `/project-time entries today --project "Ice Fog Analytics"`. Type `--project ` after a valid OMP view to complete stored project labels.
+
+`project-time usage` reads the local activity-enrichment counters as versioned JSON; `/project-time usage` displays them in OMP. Both are global, read-only, and make no model calls. Each operation and model reports attempts, outcomes, and reported input, output, cache-read, and cache-write tokens. Missing counters mean **unknown**, not zero. An empty report means no recorded attempts, not zero historical spend. These counters are separate from the time ledger and exclude the main OMP conversation.
 
 ## Local data
 
@@ -150,6 +153,10 @@ npm pack --dry-run
 ```
 
 Source modules use `@/` imports rooted at `src/`. `tsc-alias` rewrites them to relative `.js` imports in `dist/`, so the published ESM plugin has no unresolved source aliases. OMP hosts it with Bun; Node runs the development and test tooling.
+
+### Compare activity enrichment
+
+From a development checkout, `bun scripts/compare-activity-enrichment.ts --local-only` compares deterministic activity with Ollama `qwen3:1.7b` on fixed synthetic examples. `--include-codex` also sends those examples to OpenAI Codex `gpt-6.2-sol` and can consume remote quota; `--codex-only` skips Ollama. The script uses no session prompts and never enables enrichment in OMP. It prints per-run results and adds actual attempts to `project-time usage`. See the [field-level comparison](docs/qa-scenarios/evidence-contract.md#activity-enrichment-comparison) for measured costs and limits.
 
 ## Troubleshooting
 

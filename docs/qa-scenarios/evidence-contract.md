@@ -77,6 +77,18 @@ These scenarios protect the public evidence contract. They are behavior checks, 
 - Automated evidence: [`test/config.test.ts`](../../test/config.test.ts)
 - Focused command: `node --import tsx --test --test-name-pattern='retired repository billing setting' test/*.test.ts`
 
+## Activity enrichment comparison
+
+The fixed synthetic set covers a GitHub issue, a Jira verification request, a task without an identifier, and a status-only prompt. The three tasks are scored separately for a usable label and a narrative containing the requested facts without a detected unsupported claim. The fourth tests whether the route correctly abstains. This is a lexical rubric, not a general measure of faithfulness.
+
+| Route | Useful labels | Narratives meeting rubric | Abstained on status (label / narrative) | Label input / output tokens | Narrative input / output tokens |
+| --- | --- | --- | --- | --- | --- |
+| Deterministic | 2/3 | 0/3 | Yes / Yes | No calls | No calls |
+| Ollama `qwen3:1.7b` | 1/3 | 3/3 | No / No | 390 / 39 | 378 / 103 |
+| OpenAI Codex `gpt-6.2-sol` | 3/3 | 3/3 | Yes / Yes | 338 / 40 | 330 / 95 |
+
+Counts cover four successful requests per field per model. Ollama reported no cache counters. Codex reported zero cache reads (already included in input) and did not report cache writes. An earlier Codex SDK returned HTTP 400 for eight requests without usage, so the successful-run totals are not a claim about the cost of every attempt. The comparison used OMP and the evaluation SDK at 19.5.0 for the successful remote run. The remote model supplied one additional usable label relative to deterministic evidence, but no additional qualifying task narrative relative to Ollama. Four cases do not establish a reason to spend remote quota on every prompt.
+
 ## Baseline Automation
 
 Run `npm test` for repository-wide regression coverage. The package's test script runs TypeScript tests through Node and `tsx`; it is the documented automated check for this repository.

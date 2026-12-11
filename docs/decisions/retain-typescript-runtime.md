@@ -6,7 +6,7 @@ Keep TypeScript source, published ESM JavaScript, OMP's Bun host, and Node-based
 
 ## Context
 
-Project Time runs inside OMP, registers lifecycle hooks and commands, calls the host UI, and uses OMP's model-completion API. Its standalone CLI shares the same evidence domain and persistence implementation. The ledger selects `bun:sqlite` in OMP and `node:sqlite` in Node through one small adapter.
+Project Time runs inside OMP, registers lifecycle hooks and commands, and calls the host UI. Its standalone CLI shares the same evidence domain and persistence implementation. The ledger selects `bun:sqlite` in OMP and `node:sqlite` in Node through one small adapter.
 
 A rewrite of the evidence domain would still need a JavaScript host adapter. A separate process or native module would introduce a serialization or FFI boundary, another build/distribution path, and additional shutdown and error-handling responsibilities. It would not by itself fix disagreement between migration, autocomplete, and prune preview semantics.
 

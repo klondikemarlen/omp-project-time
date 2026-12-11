@@ -52,6 +52,27 @@ async function managedStorageBytes(home: string): Promise<number> {
   return total
 }
 
+test("when reading usage before any enrichment, leaves time tracking uninitialized", async () => {
+  // Arrange
+  const home = await mkdtemp(path.join(tmpdir(), "project-time-cli-"))
+
+  try {
+    // Act
+    const { stdout } = await runCli(home, "usage")
+
+    // Assert
+    assert.deepEqual(JSON.parse(stdout), {
+      format: "omp-project-time/activity-usage",
+      version: 1,
+      totalAttempts: 0,
+      groups: [],
+    })
+    await assert.rejects(stat(path.join(home, ".omp", "project-time")), { code: "ENOENT" })
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
 test("when exporting entries from the direct binary, writes the complete JSON snapshot", async () => {
   // Arrange
   const home = await mkdtemp(path.join(tmpdir(), "project-time-cli-"))

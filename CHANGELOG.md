@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Passive time tracking no longer spends model tokens or generates worklog narratives. Resolved work items supply activity labels; existing evidence remains readable.
+
+### Added
+
+- Inspect recorded enrichment attempts and provider-reported tokens with `project-time usage` or `/project-time usage`.
+
 ### Fixed
 
 - Recording waits for a brief SQLite write lock instead of immediately dropping the attempt. Longer contention still reports an error.

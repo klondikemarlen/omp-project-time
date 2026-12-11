@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { readActivityUsage } from "./activity-usage/usage.js";
 import {
   defaultProjectTimeDataRoot,
   prepareProjectTimeDataRoot,
@@ -24,10 +25,12 @@ function parseProjectTimeCliCommand(args) {
       return { kind: command, project: options[1] };
     }
   }
+  if (command === "usage" && options.length === 0) return { kind: "usage" };
   if (command === "prune") return parsePruneCommand(options);
   throw new Error(
     "Usage: project-time entries [--project NAME]\n" +
       "       project-time stats [--project NAME]\n" +
+      "       project-time usage\n" +
       "       project-time prune --before YYYY-MM-DD [--dry-run]",
   );
 }
@@ -84,6 +87,10 @@ function localDateStartAtMs(value) {
 export async function runProjectTimeCli(args) {
   const command = parseProjectTimeCliCommand(args);
   const dataRoot = defaultProjectTimeDataRoot();
+  if (command.kind === "usage") {
+    process.stdout.write(`${JSON.stringify(readActivityUsage(dataRoot))}\n`);
+    return;
+  }
   await prepareProjectTimeDataRoot(dataRoot);
   const recorder = new AutomaticTimeLogRecorder();
   if (command.kind === "entries") {

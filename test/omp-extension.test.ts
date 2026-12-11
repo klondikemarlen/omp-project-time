@@ -5,194 +5,145 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import ompProjectTimeExtension from "../src/omp-extension.js";
 import { parseProjectTimeConfig } from "../src/config/project-time-config.js";
+import type { ExtensionApi, ExtensionContext } from "../src/extension/types.js";
 import { TimeLogLedger } from "../src/time-log/infrastructure/ledger.js";
-import type {
-  ActivityGenerationContext,
-  BeforeAgentStartHandler,
-  AgentRunHandler,
-  ExtensionApi,
-  ExtensionContext,
-  SessionHandler,
-} from "../src/extension/types.js";
 
-test("when optional generation never settles, records unlabeled automatic evidence", async (t) => {
-  // Arrange
-  let nowMs = 1_000_000;
-  t.mock.method(Date, "now", () => nowMs++);
-  const directory = await mkdtemp(path.join(tmpdir(), "project-time-timeout-"));
-  const timeLogPath = path.join(directory, "time-log.sqlite");
-  let beforeAgentStart: BeforeAgentStartHandler | undefined;
-  let sessionShutdown: SessionHandler | undefined;
-  let agentStart: AgentRunHandler | undefined;
-  const pi: ExtensionApi = {
-    events: {
-      emit() {},
-      on() {
-        return () => {};
-      },
+import ompProjectTimeExtension from "../src/omp-extension.js";
+
+const tinyModel = {
+  provider: "ollama",
+  id: "tiny-test-model",
+};
+const remoteModel = {
+  provider: "openai",
+  id: "remote-test-model",
+};
+
+const unavailableProviders = [
+  {
+    scenario: "no local model is available",
+    localModel: undefined,
+    getApiKey: async () => undefined,
+  },
+  {
+    scenario: "the local provider rejects",
+    localModel: tinyModel,
+    getApiKey: async () => {
+      throw new Error("Local provider unavailable");
     },
-    registerCommand() {},
-    on(event, handler) {
-      if (event === "before_agent_start") {
-        beforeAgentStart = handler as BeforeAgentStartHandler;
-      }
-      if (event === "session_shutdown") {
-        sessionShutdown = handler as SessionHandler;
-      }
-      if (event === "agent_start") {
-        agentStart = handler as AgentRunHandler;
-      }
-    },
-    appendEntry() {},
-  };
-  const context: ExtensionContext = {
-    cwd: directory,
-    ui: {
-      notify() {},
-      setStatus() {},
-      theme: {
-        fg(_color, text) {
-          return text;
+  },
+  {
+    scenario: "the local provider never responds",
+    localModel: tinyModel,
+    getApiKey: () => new Promise<never>(() => {}),
+  },
+];
+
+for (const provider of unavailableProviders) {
+  test(`when ${provider.scenario}, tracks labeled intervals without consulting providers`, async (t) => {
+    // Arrange
+    let nowMs = 1_000_000;
+    t.mock.method(Date, "now", () => nowMs);
+    const directory = await mkdtemp(path.join(tmpdir(), "project-time-passive-"));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    execFileSync("git", ["init", "--quiet", "--initial-branch=main", directory]);
+    const timeLogPath = path.join(directory, "time-log.sqlite");
+    const handlers = new Map<
+      string,
+      (event: never, ctx: ExtensionContext) => Promise<void>
+    >();
+    const pi: ExtensionApi = {
+      events: {
+        emit() {},
+        on() {
+          return () => {};
         },
       },
-    },
-    sessionManager: {
-      getSessionId: () => "session",
-      getHeader: () => null,
-      getEntries: () => [],
-    },
-  };
-
-  try {
-    execFileSync("git", ["init", "--quiet", directory]);
+      registerCommand() {},
+      on(event, handler) {
+        handlers.set(event, handler);
+      },
+      appendEntry() {},
+    };
+    const getApiKey = t.mock.fn(provider.getApiKey);
+    const currentModel = t.mock.fn(() => remoteModel);
+    const resolveModel = t.mock.fn(() => provider.localModel);
+    const providerHost = {
+      model: provider.localModel,
+      models: {
+        current: currentModel,
+        resolve: resolveModel,
+      },
+      modelRegistry: {
+        getApiKey,
+      },
+    };
+    const context: ExtensionContext = {
+      ...providerHost,
+      cwd: directory,
+      ui: {
+        notify() {},
+        setStatus() {},
+        theme: {
+          fg(_color, text) {
+            return text;
+          },
+        },
+      },
+      sessionManager: {
+        getSessionId: () => "session",
+        getHeader: () => null,
+        getEntries: () => [],
+      },
+    };
     ompProjectTimeExtension(pi, {
-      activityGenerationTimeoutMs: 0,
-      generateActivity: () => new Promise<never>(() => {}),
       loadConfig: async () => parseProjectTimeConfig(),
       timeLogPath,
     });
+    const beforeAgentStart = handlers.get("before_agent_start");
+    const agentStart = handlers.get("agent_start");
+    const sessionShutdown = handlers.get("session_shutdown");
     assert.ok(beforeAgentStart);
-    assert.ok(sessionShutdown);
     assert.ok(agentStart);
+    assert.ok(sessionShutdown);
 
     // Act
-    await beforeAgentStart({ prompt: "Record this prompt." }, context);
-    await agentStart({ type: "agent_start" }, context);
-    await sessionShutdown({}, context);
+    await beforeAgentStart({ prompt: "Fix issue #27 using /synthetic/private/plan.txt." } as never, context);
+    nowMs = 1_005_000;
+    await agentStart({ type: "agent_start" } as never, context);
+    nowMs = 1_035_000;
+    await sessionShutdown({} as never, context);
 
     // Assert
     const entries = await new TimeLogLedger(timeLogPath).entries();
-    assert.deepEqual(entries.map((entry) => entry.sourceKind).sort(), [
-      "agent_turn_elapsed",
-      "human_active",
-    ]);
-    assert.equal(
-      entries.every(
-        (entry) =>
-          entry.activity === undefined &&
-          entry.workItemAttribution === "unassigned" &&
-          entry.narrative === undefined,
-      ),
-      true,
-    );
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
-});
-
-test("when generating labels, uses recorded repository context and preserves unlabeled evidence", async (t) => {
-  // Arrange
-  let nowMs = 1_000_000;
-  t.mock.method(Date, "now", () => nowMs++);
-  const directory = await mkdtemp(path.join(tmpdir(), "project-time-context-"));
-  const timeLogPath = path.join(directory, "time-log.sqlite");
-  const generatedContexts: Array<ActivityGenerationContext | undefined> = [];
-  let beforeAgentStart: BeforeAgentStartHandler | undefined;
-  let sessionShutdown: SessionHandler | undefined;
-  let agentStart: AgentRunHandler | undefined;
-  const pi: ExtensionApi = {
-    events: {
-      emit() {},
-      on() {
-        return () => {};
-      },
-    },
-    registerCommand() {},
-    on(event, handler) {
-      if (event === "before_agent_start") {
-        beforeAgentStart = handler as BeforeAgentStartHandler;
-      }
-      if (event === "session_shutdown") {
-        sessionShutdown = handler as SessionHandler;
-      }
-      if (event === "agent_start") {
-        agentStart = handler as AgentRunHandler;
-      }
-    },
-    appendEntry() {},
-  };
-  const context: ExtensionContext = {
-    cwd: directory,
-    ui: {
-      notify() {},
-      setStatus() {},
-      theme: {
-        fg(_color, text) {
-          return text;
+    assert.deepEqual(
+      entries.map(({ sourceKind, startAtMs, endAtMs, activity, narrative }) => ({
+        sourceKind,
+        startAtMs,
+        endAtMs,
+        activity,
+        narrative,
+      })),
+      [
+        {
+          sourceKind: "agent_turn_elapsed",
+          startAtMs: 1_005_000,
+          endAtMs: 1_035_000,
+          activity: "Issue 27",
+          narrative: undefined,
         },
-      },
-    },
-    sessionManager: {
-      getSessionId: () => "session",
-      getHeader: () => null,
-      getEntries: () => [],
-    },
-  };
-
-  try {
-    execFileSync("git", ["init", "--quiet", directory]);
-    execFileSync("git", [
-      "-C",
-      directory,
-      "remote",
-      "add",
-      "origin",
-      "git@github.com:acme/wrap.git",
-    ]);
-    ompProjectTimeExtension(pi, {
-      generateActivity: async (_prompt, _ctx, activityContext) => {
-        generatedContexts.push(activityContext);
-        return {};
-      },
-      loadConfig: async () => parseProjectTimeConfig(),
-      gitContextResolver: { resolve: async () => ({}) },
-      timeLogPath,
-    });
-    assert.ok(beforeAgentStart);
-    assert.ok(sessionShutdown);
-    assert.ok(agentStart);
-
-    // Act
-    await beforeAgentStart({ prompt: "Review the automatic labels." }, context);
-    await agentStart({ type: "agent_start" }, context);
-    await sessionShutdown({}, context);
-
-    // Assert
-    assert.deepEqual(generatedContexts, [
-      {
-        project: "wrap",
-        repositoryIdentity: "github.com/acme/wrap",
-      },
-    ]);
-    const entries = await new TimeLogLedger(timeLogPath).entries();
-    assert.equal(entries.length, 2);
-    assert.equal(
-      entries.every((entry) => entry.activity === undefined),
-      true,
+        {
+          sourceKind: "human_active",
+          startAtMs: 1_000_000,
+          endAtMs: 1_035_000,
+          activity: "Issue 27",
+          narrative: undefined,
+        },
+      ],
     );
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
-});
+    assert.equal(currentModel.mock.callCount(), 0);
+    assert.equal(resolveModel.mock.callCount(), 0);
+    assert.equal(getApiKey.mock.callCount(), 0);
+  });
+}

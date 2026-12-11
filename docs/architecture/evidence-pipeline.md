@@ -22,7 +22,7 @@ flowchart LR
 
 | Owner                                                    | Responsibility                                                                                                 | Depends on                                           |
 | -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| `src/index.ts` and `src/omp-extension.ts`                | Public extension entrypoint and default activity generator wiring                                              | OMP extension API                                    |
+| `src/index.ts` and `src/omp-extension.ts`                | Public extension entrypoint and hook registration                                              | OMP extension API                                    |
 | `src/extension/runtime.ts`                               | Registers OMP hooks, commands, and live snapshots; coordinates status, activity, state, and recorder calls         | Extension interfaces and application/domain services |
 | `src/extension/application/session-state-coordinator.ts` | Owns active-window session-state transitions                                                                   | Domain state                                         |
 | `src/time-log/recorder.ts`                               | Converts session settlements and agent turns into automatic-entry inputs; serializes per-session activity work | Git adapter, domain entry creation, ledger           |
