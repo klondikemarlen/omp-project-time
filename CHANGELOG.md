@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Queued prompts count toward human activity at submission, not delivery. Withdrawing a queued prompt no longer hides that interaction, automated messages do not start human windows, and queued deliveries no longer erase the agent's elapsed time.
 - Recording waits for a brief SQLite write lock instead of immediately dropping the attempt. Longer contention still reports an error.
 - Losing the time-log lock now reports an error for the affected operation instead of terminating the OMP session.
 

@@ -44,7 +44,7 @@ The runtime starts AI evidence at OMP's `agent_start`. Per-turn `turn_end` event
 
 Terminal notifications are valid even while OMP is unwinding an in-flight prompt and `isIdle()` is still false. Run ownership and callback timestamps are captured before asynchronous observation work; a later run cannot adopt an already queued terminal callback.
 
-An observed `session_shutdown` or completed `session_switch` closes and flushes an unfinished run exactly once at that boundary; neither proves normal completion or meaningful productivity. A new prompt discards an older in-memory run whose terminal event was not observed rather than inventing its end. A crash loses unclosed AI evidence: reads, restarts, and upgrades never extrapolate it or repair the incomplete intervals recorded before 9.4.2.
+An observed `session_shutdown` or completed `session_switch` closes and flushes an unfinished run exactly once at that boundary; neither proves normal completion or meaningful productivity. A queued submission or delivery does not end a run. A fresh, independent `agent_start` supersedes an unfinished run without inventing its end. A crash loses unclosed AI evidence: reads, restarts, and upgrades never extrapolate it.
 
 ### Live Worklog Snapshots
 
@@ -56,11 +56,11 @@ Snapshots are read-only and transient; they neither add ledger entries nor expos
 
 ### Git Context Observation
 
-The runtime samples Git context at prompts, settlements, and refreshes, including while AI work continues beyond the human-active window. Observations are applied in callback order so a slow GitHub response cannot overwrite a newer transition or invert interval bounds. Branch, worktree, and work-item changes settle the old human segment and split an open AI interval before installing the new context. Queued writes capture repository and context facts from their initiating observation instead of reading later mutable session fields; session-state history is appended only to its currently selected host session.
+The runtime samples Git context at prompts, settlements, and refreshes, including while AI work continues beyond the human-active window. Observations are applied in callback order so a slow GitHub response cannot overwrite a newer transition or invert interval bounds. Git context transitions segment both active clocks. Work-item changes apply independently: queuing work for B does not relabel an agent executing A, and delivering B does not relabel the human's latest submission. Queued writes capture repository and context facts from their initiating observation instead of reading later mutable session fields; session-state history is appended only to its currently selected host session.
 
 OMP reuses a mutable session manager across switches, including while old lifecycle callbacks are still being delivered. Agent callbacks therefore use the session ID captured by the recorded run, not the manager's later selection. History writes check the manager's live selected ID at append time, and terminal observations drain queued ledger writes without discarding the human-window snapshot.
 
-Prompt admission captures its session ID and history before queueing. If cancellation replaces that session before state application, the queued prompt is discarded rather than attributed to the new session.
+For human evidence, `input` with source `interactive` supplies an observation of a submission, not a provider delivery. The callback time is not an exact physical keypress timestamp. The extension captures the observed context before asynchronous processing; if the session changes before application, the stale observation must not be attributed to its replacement. A delivered message alone cannot establish human origin, including when its transcript role is `user`. Historical windows are not reconstructed.
 
 `GitContextResolver` hashes the canonical worktree administrative directory and stores only the digest. Local worktrees share the repository's common-directory identity while retaining separate worktree identities. Optional GitHub lookup validates both the head branch and origin repository, caches successes and failures for one minute, and never converts an unavailable lookup into guessed PR metadata. The domain owns Jira extraction, provenance, and validation. SQLite's JSON entry storage needs no schema migration for these additive v1 fields.
 
