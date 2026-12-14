@@ -30,6 +30,14 @@ These scenarios protect the public evidence contract. They are behavior checks, 
 - Automated evidence: [`test/runtime.test.ts`](../../test/runtime.test.ts)
 - Manual OMP check: open `/project-time entries today --project NAME`; verify the displayed project, separate source totals, and read-only bounded view.
 
+## Queued Submissions
+
+In an isolated top-level terminal with a one-minute active window, submit A and hold the model reply. After A's human window expires, queue B, C and D, withdraw D, and wait another minute before releasing the reply. Have an extension send E after the run. Inspect `project-time entries` for that session before release and after exit.
+
+- Human evidence covers A, B, C and D at submission. No new human window opens when B, C or E is delivered.
+- Agent evidence covers the observed run from start to end, including the wait. Only delivered work can label it; D never appears on an agent row. E can start a separate agent run without human activity.
+- Verify bounds and source-specific work items, not just project totals. Use a disposable ledger and synthetic prompts; the provider can be a loopback responder.
+
 ## Concurrent Evidence
 
 **Given** overlapping top-level repository intervals, **when** entries are recorded and exported, **then** every raw interval is retained. Do not expect a union, allocation, billable total, or automatic source aggregation.

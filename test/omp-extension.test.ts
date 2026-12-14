@@ -101,15 +101,20 @@ for (const provider of unavailableProviders) {
       loadConfig: async () => parseProjectTimeConfig(),
       timeLogPath,
     });
+    const input = handlers.get("input");
     const beforeAgentStart = handlers.get("before_agent_start");
     const agentStart = handlers.get("agent_start");
     const sessionShutdown = handlers.get("session_shutdown");
+    assert.ok(input);
     assert.ok(beforeAgentStart);
     assert.ok(agentStart);
     assert.ok(sessionShutdown);
 
     // Act
-    await beforeAgentStart({ prompt: "Fix issue #27 using /synthetic/private/plan.txt." } as never, context);
+    const text = "Fix issue #27 using /synthetic/private/plan.txt.";
+    await input({ type: "input", source: "interactive", text } as never, context);
+    nowMs = 1_003_000;
+    await beforeAgentStart({ type: "before_agent_start", prompt: text } as never, context);
     nowMs = 1_005_000;
     await agentStart({ type: "agent_start" } as never, context);
     nowMs = 1_035_000;
@@ -118,24 +123,26 @@ for (const provider of unavailableProviders) {
     // Assert
     const entries = await new TimeLogLedger(timeLogPath).entries();
     assert.deepEqual(
-      entries.map(({ sourceKind, startAtMs, endAtMs, activity, narrative }) => ({
-        sourceKind,
-        startAtMs,
-        endAtMs,
-        activity,
-        narrative,
-      })),
+      entries
+        .map(({ sourceKind, startAtMs, endAtMs, activity, narrative }) => ({
+          sourceKind,
+          startAtMs,
+          endAtMs,
+          activity,
+          narrative,
+        }))
+        .sort((first, second) => first.startAtMs - second.startAtMs),
       [
         {
-          sourceKind: "agent_turn_elapsed",
-          startAtMs: 1_005_000,
+          sourceKind: "human_active",
+          startAtMs: 1_000_000,
           endAtMs: 1_035_000,
           activity: "Issue 27",
           narrative: undefined,
         },
         {
-          sourceKind: "human_active",
-          startAtMs: 1_000_000,
+          sourceKind: "agent_turn_elapsed",
+          startAtMs: 1_005_000,
           endAtMs: 1_035_000,
           activity: "Issue 27",
           narrative: undefined,

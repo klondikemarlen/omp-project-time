@@ -11,8 +11,13 @@ import type { TimeLogEntry } from "../src/time-log/domain/model.js";
 import { parseTimeLogEntry } from "../src/time-log/domain/parse-entry.js";
 import { createAutomaticTimeLogEntry } from "../src/time-log/domain/create-automatic-entry.js";
 import { recordAutomaticTimeLogEntry } from "../src/time-log/domain/record-automatic-entry.js";
-import { AutomaticTimeLogRecorder } from "../src/time-log/recorder.js";
 import { lock } from "../src/vendor/proper-lockfile.js";
+
+import { SessionStateCoordinator } from "../src/extension/application/session-state-coordinator.js";
+import {
+  AutomaticTimeLogRecorder,
+  type TimeLogAttribution,
+} from "../src/time-log/recorder.js";
 
 const minute = 60_000;
 const start = Date.UTC(2026, 0, 1);
@@ -801,110 +806,245 @@ test("when agent evidence carries an activity narrative, persists it with the in
   });
 });
 
-test("when a prompt carries an activity narrative, persists it through the recorder", async () => {
-  // Arrange
-  const directory = await mkdtemp(
-    path.join(tmpdir(), "time-log-recorder-test-"),
-  );
-  const databasePath = path.join(directory, "ledger.sqlite");
-  const narrative = {
-    text: "Review PR #84: capture detailed activity narratives and verify downstream interval-duration access.",
-    source: "generated" as const,
-  };
-  const workItem = {
-    kind: "pull_request" as const,
-    number: 84,
-    repository: "github.com/acme/project-time",
-    source: "user_provided" as const,
-  };
-  const nextWorkItem = {
-    kind: "issue" as const,
-    number: 99,
-    repository: "github.com/acme/project-time",
-    source: "user_provided" as const,
-  };
-
+async function withRecorder(
+  check: (recorder: AutomaticTimeLogRecorder, cwd: string) => Promise<void>,
+) {
+  const cwd = await mkdtemp(path.join(tmpdir(), "time-log-recorder-test-"));
   try {
-    await execFileAsync("git", ["init", "--quiet", directory]);
+    await execFileAsync("git", ["init", "--quiet", cwd]);
     await execFileAsync("git", [
       "-C",
-      directory,
+      cwd,
       "remote",
       "add",
       "origin",
       "git@github.com:acme/project-time.git",
     ]);
 
-    const recorder = new AutomaticTimeLogRecorder(databasePath);
+    const recorder = new AutomaticTimeLogRecorder(path.join(cwd, "ledger.sqlite"));
+    await check(recorder, cwd);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+}
+
+function notifyTimeLogError(message: string): never {
+  assert.fail(message);
+}
+
+test("when human submissions and agent deliveries diverge, records both timelines without crossing attribution", async () => {
+  await withRecorder(async (recorder, cwd) => {
+    // Arrange
+    const coordinator = new SessionStateCoordinator(recorder, () => {});
+    const update = {
+      config: {
+        activeWindowMinutes: 5,
+        refreshIntervalSeconds: 15,
+        label: "dev",
+      },
+      cwd,
+      entries: [],
+      nowMs: start,
+      sessionId: "session",
+      notifyTimeLogError,
+    };
+    const reviewNarrative = {
+      text: "Review PR #84",
+      source: "generated" as const,
+    };
+    const initialWorkItem = {
+      kind: "pull_request" as const,
+      number: 84,
+      source: "user_provided" as const,
+    };
+    await coordinator.setActivity(
+      update,
+      "Code Review",
+      reviewNarrative,
+      initialWorkItem,
+      "explicit_prompt",
+    );
+    await coordinator.recordPrompt(update);
+    recorder.recordAgentStart("session", cwd, start);
+    recorder.recordAgentActivity(
+      "session",
+      cwd,
+      start,
+      {
+        activity: "Code Review",
+        narrative: reviewNarrative,
+        workItem: initialWorkItem,
+        workItemAttribution: "explicit_prompt",
+      },
+      notifyTimeLogError,
+    );
 
     // Act
-    recorder.recordPromptStart(
-      "session",
-      directory,
-      start,
-      "Code Review",
-      narrative,
-      workItem,
-    );
-    recorder.recordAgentStart("session", start);
-    recorder.recordActivityChange(
-      "session",
-      start + minute,
-      "Code Review",
-      narrative,
-      () => {},
-      nextWorkItem,
-    );
-    recorder.recordSettlement(
+    const submission = {
+      ...update,
+      nowMs: start + minute,
+    };
+    await coordinator.setActivity(
+      submission,
+      "Issue",
+      undefined,
       {
-        cwd: directory,
-        nowMs: start + 2 * minute,
-        sessionId: "session",
-        stateBeforeSettlement: {
-          promptCount: 1,
-          activeMilliseconds: 0,
-          activeStartAtMs: start,
-          activeUntilMs: start + 5 * minute,
-          activity: "Code Review",
-          narrative,
-          activityStartedAtMs: start,
-          workItem: nextWorkItem,
-        },
-        settledState: {
-          promptCount: 1,
-          activeMilliseconds: minute,
-          activeStartAtMs: start,
-          activeUntilMs: start + 5 * minute,
-          lastSettledAtMs: start + 2 * minute,
-          activity: "Code Review",
-          narrative,
-          activityStartedAtMs: start + minute,
-          workItem: nextWorkItem,
-        },
+        kind: "issue",
+        number: 99,
+        source: "user_provided",
       },
-      () => {},
+      "explicit_prompt",
     );
-    recorder.recordAgentTurnEnd("session", start + 2 * minute, () => {});
-    await recorder.flush("session", () => {});
+    await coordinator.recordPrompt(submission);
 
-    const entries = await recorder.entries();
+    recorder.recordAgentActivity(
+      "session",
+      cwd,
+      start + 2 * minute,
+      {
+        activity: "Issue",
+        workItem: {
+          kind: "issue",
+          number: 101,
+          source: "user_provided",
+        },
+        workItemAttribution: "explicit_prompt",
+      },
+      notifyTimeLogError,
+    );
+    await coordinator.settle({
+      ...update,
+      nowMs: start + 3 * minute,
+    });
+    recorder.recordAgentTurnEnd("session", start + 3 * minute, notifyTimeLogError);
+    await coordinator.flush("session", notifyTimeLogError);
 
     // Assert
+    const entries = await recorder.entries();
     assert.deepEqual(
-      entries.map((entry) => entry.sourceKind),
-      ["agent_turn_elapsed", "human_active", "agent_turn_elapsed"],
+      entries.map(({ sourceKind, workItem, narrative, startAtMs, endAtMs }) => [
+        sourceKind,
+        workItem?.kind === "jira" ? workItem.key : workItem?.number,
+        narrative?.text,
+        startAtMs,
+        endAtMs,
+      ]),
+      [
+        ["human_active", 84, "Review PR #84", start, start + minute],
+        ["agent_turn_elapsed", 84, "Review PR #84", start, start + 2 * minute],
+        ["human_active", 99, undefined, start + minute, start + 3 * minute],
+        ["agent_turn_elapsed", 101, undefined, start + 2 * minute, start + 3 * minute],
+      ],
     );
+  });
+});
+
+test("when agent work has no human observation, splits elapsed evidence at an observed Git transition", async () => {
+  await withRecorder(async (recorder, cwd) => {
+    // Arrange
+    const first: TimeLogAttribution = {
+      gitContext: {
+        head: {
+          kind: "branch",
+          name: "main",
+          source: "active_branch",
+        },
+        worktree: {
+          id: "1".repeat(64),
+          source: "local_git",
+        },
+      },
+    };
+    const next: TimeLogAttribution = {
+      gitContext: {
+        head: {
+          kind: "branch",
+          name: "release",
+          source: "active_branch",
+        },
+        worktree: {
+          id: "1".repeat(64),
+          source: "local_git",
+        },
+      },
+    };
+
+    // Act
+    recorder.recordAgentStart("session", cwd, start);
+    recorder.recordAgentActivity("session", cwd, start, first, notifyTimeLogError);
+    recorder.recordAgentActivity("session", cwd, start + minute, next, notifyTimeLogError);
+    recorder.recordAgentActivity("session", cwd, start + 2 * minute, next, notifyTimeLogError);
+    recorder.recordAgentTurnEnd("session", start + 3 * minute, notifyTimeLogError);
+    await recorder.flush("session", notifyTimeLogError);
+
+    // Assert
+    const entries = await recorder.entries();
     assert.deepEqual(
-      entries.map((entry) => entry.workItem),
-      [workItem, nextWorkItem, nextWorkItem],
+      entries.map(({ sourceKind, project, gitContext, startAtMs, endAtMs }) => [
+        sourceKind,
+        project,
+        gitContext?.head.kind === "branch" ? gitContext.head.name : undefined,
+        startAtMs,
+        endAtMs,
+      ]),
+      [
+        ["agent_turn_elapsed", "project-time", "main", start, start + minute],
+        ["agent_turn_elapsed", "project-time", "release", start + minute, start + 3 * minute],
+      ],
     );
+  });
+});
+
+test("when a fresh agent run supersedes an unfinished one, retains only segments with observed ends", async () => {
+  await withRecorder(async (recorder, cwd) => {
+    // Arrange
+    recorder.recordAgentStart("session", cwd, start);
+    recorder.recordAgentActivity(
+      "session",
+      cwd,
+      start + minute,
+      {
+        activity: "Follow-up",
+      },
+      notifyTimeLogError,
+    );
+
+    // Act
+    recorder.recordAgentStart("session", cwd, start + 3 * minute);
+    recorder.recordAgentTurnEnd("session", start + 4 * minute, notifyTimeLogError);
+    await recorder.flush("session", notifyTimeLogError);
+
+    // Assert
+    const entries = await recorder.entries();
     assert.deepEqual(
-      entries.map((entry) => entry.narrative),
-      [narrative, narrative, narrative],
+      entries.map(({ sourceKind, startAtMs, endAtMs }) => [sourceKind, startAtMs, endAtMs]),
+      [
+        ["agent_turn_elapsed", start, start + minute],
+        ["agent_turn_elapsed", start + 3 * minute, start + 4 * minute],
+      ],
     );
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+  });
+});
+
+test("when a later agent start continues the announced run, keeps the original open bound", async () => {
+  await withRecorder(async (recorder, cwd) => {
+    // Arrange
+    recorder.recordAgentStart("session", cwd, start);
+
+    // Act
+    recorder.recordAgentStart("session", cwd, start + minute, {
+      continuation: true,
+    });
+    recorder.recordAgentTurnEnd("session", start + 2 * minute, notifyTimeLogError);
+    await recorder.flush("session", notifyTimeLogError);
+
+    // Assert
+    const entries = await recorder.entries();
+    assert.deepEqual(
+      entries.map(({ sourceKind, startAtMs, endAtMs }) => [sourceKind, startAtMs, endAtMs]),
+      [["agent_turn_elapsed", start, start + 2 * minute]],
+    );
+  });
 });
 
 test("when a ledger is reopened, preserves automatic intervals and their deduplication keys", async () => {

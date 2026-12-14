@@ -43,6 +43,15 @@ export type CommandCompletion = {
 
 export type CommandHandler = (args: string, ctx: ExtensionContext) => Promise<void>
 
+export type InputEvent = {
+  type: "input"
+  source: "interactive" | "rpc" | "extension"
+  text: string
+  images?: readonly unknown[]
+}
+
+export type InputHandler = (event: InputEvent, ctx: ExtensionContext) => Promise<void>
+
 export type BeforeAgentStartHandler = (
   event: { prompt: string },
   ctx: ExtensionContext,
@@ -53,8 +62,8 @@ export type SessionHandler = (
   ctx: ExtensionContext,
 ) => Promise<void>
 
-export type TurnEndHandler = (
-  event: { type: "turn_end" },
+type TurnHandler<Type extends "turn_start" | "turn_end"> = (
+  event: { type: Type },
   ctx: ExtensionContext,
 ) => Promise<void>
 
@@ -104,8 +113,10 @@ export type ExtensionApi = {
   ): void
   on(event: "session_start", handler: SessionHandler): void
   on(event: "session_switch", handler: SessionHandler): void
+  on(event: "input", handler: InputHandler): void
   on(event: "before_agent_start", handler: BeforeAgentStartHandler): void
-  on(event: "turn_end", handler: TurnEndHandler): void
+  on(event: "turn_start", handler: TurnHandler<"turn_start">): void
+  on(event: "turn_end", handler: TurnHandler<"turn_end">): void
   on(event: "agent_start", handler: AgentRunHandler): void
   on(event: "agent_end", handler: AgentRunHandler): void
   on(event: "session_shutdown", handler: SessionHandler): void

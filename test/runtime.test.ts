@@ -5,11 +5,11 @@ import path from "node:path";
 import test from "node:test";
 
 import type {
-  BeforeAgentStartHandler,
   CommandCompletion,
   CommandHandler,
   ExtensionApi,
   ExtensionContext,
+  InputHandler,
 } from "../src/extension/types.js";
 
 import { ProjectTimeRuntime } from "../src/extension/runtime.js";
@@ -25,7 +25,7 @@ test("when viewing entries and statistics, shows bounded evidence and source-sep
   const persistedWorkItemAttributions: unknown[] = [];
   const coverageStart = new Date(2026, 0, 1).getTime();
   const now = new Date(2026, 0, 1, 12);
-  const handlers: { beforeAgentStart?: BeforeAgentStartHandler } = {};
+  let input: InputHandler | undefined;
   let completionValues: string[] = [];
   let argumentCompletions:
     ((argumentPrefix: string) => CommandCompletion[] | null) | undefined;
@@ -45,10 +45,8 @@ test("when viewing entries and statistics, shows bounded evidence and source-sep
       );
     },
     on(event, listener) {
-      if (event === "before_agent_start") {
-        // The event discriminator selects this ExtensionApi overload.
-        const beforeAgentStartListener = listener as BeforeAgentStartHandler;
-        handlers.beforeAgentStart = beforeAgentStartListener;
+      if (event === "input") {
+        input = listener as InputHandler;
       }
     },
     appendEntry(_customType, data) {
@@ -207,7 +205,7 @@ test("when viewing entries and statistics, shows bounded evidence and source-sep
     assert.equal(argumentCompletions?.("entries extra "), null);
     assert.equal(argumentCompletions?.("garbage --project "), null);
     assert.ok(handler);
-    assert.ok(handlers.beforeAgentStart);
+    assert.ok(input);
 
     // Act
     await handler("", context);
@@ -290,18 +288,19 @@ test("when viewing entries and statistics, shows bounded evidence and source-sep
       /Use --project NAME once at the end/,
     );
 
-    await handlers.beforeAgentStart(
-      { prompt: "Inspect /synthetic/private/release-notes.txt." },
+    await input(
+      { type: "input", source: "interactive", text: "Inspect /synthetic/private/release-notes.txt." },
       context,
     );
     assert.equal(persistedActivities.at(-1), undefined);
     assert.equal(persistedNarratives.at(-1), undefined);
     assert.equal(persistedWorkItemAttributions.at(-1), "unassigned");
 
-    await handlers.beforeAgentStart(
+    await input(
       {
-        prompt:
-          "Review PR #84 and check /synthetic/private/release-notes.txt for the intended behavior.",
+        type: "input",
+        source: "interactive",
+        text: "Review PR #84 and check /synthetic/private/release-notes.txt for the intended behavior.",
       },
       context,
     );
@@ -309,8 +308,8 @@ test("when viewing entries and statistics, shows bounded evidence and source-sep
     assert.equal(persistedNarratives.at(-1), undefined);
     assert.equal(persistedWorkItemAttributions.at(-1), "explicit_prompt");
 
-    await handlers.beforeAgentStart(
-      { prompt: "Continue the review without a reference." },
+    await input(
+      { type: "input", source: "interactive", text: "Continue the review without a reference." },
       context,
     );
     assert.deepEqual(persistedWorkItems.at(-1), {
@@ -321,7 +320,7 @@ test("when viewing entries and statistics, shows bounded evidence and source-sep
     assert.equal(persistedActivities.at(-1), "PR 84");
     assert.equal(persistedWorkItemAttributions.at(-1), "carried_forward");
 
-    await handlers.beforeAgentStart({ prompt: "Review PR #85." }, context);
+    await input({ type: "input", source: "interactive", text: "Review PR #85." }, context);
     assert.deepEqual(persistedWorkItems.at(-1), {
       kind: "pull_request",
       number: 85,
@@ -330,15 +329,15 @@ test("when viewing entries and statistics, shows bounded evidence and source-sep
     assert.equal(persistedActivities.at(-1), "PR 85");
     assert.equal(persistedWorkItemAttributions.at(-1), "explicit_prompt");
 
-    await handlers.beforeAgentStart(
-      { prompt: "Review PR #84 and PR #85." },
+    await input(
+      { type: "input", source: "interactive", text: "Review PR #84 and PR #85." },
       context,
     );
     assert.equal(persistedWorkItems.at(-1), undefined);
     assert.equal(persistedActivities.at(-1), undefined);
     assert.equal(persistedWorkItemAttributions.at(-1), "ambiguous");
 
-    await handlers.beforeAgentStart({ prompt: "Continue the work." }, context);
+    await input({ type: "input", source: "interactive", text: "Continue the work." }, context);
     assert.equal(persistedActivities.at(-1), undefined);
     assert.equal(persistedWorkItemAttributions.at(-1), "unassigned");
 

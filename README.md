@@ -16,7 +16,7 @@ Maintainer reference material is in the [Project Time knowledge base](docs/READM
 ## Behavior
 
 - Only top-level sessions are tracked. Subagents and artifacts do not produce entries.
-- A real user prompt keeps the human-active timer alive for `Active Window Minutes`; refreshes do not create activity.
+- An ordinary interactive prompt starts or renews `Active Window Minutes` when OMP reports the submission. Queuing is a human interaction even if you later withdraw the prompt. Delivery does not renew the window, so waiting in the queue beyond it adds no human time. RPC input, extension-generated messages, and refreshes do not open human windows.
 - Automatic entries include their source kind, top-level session, sanitized project label, one-way repository hash, interval bounds, and a coarse activity label, but never a working-directory path. When `origin` resolves, entries also retain a normalized lowercase `host/path` repository identity without a protocol, credential, raw URL, or local filesystem path.
 - Passive tracking never calls a local or remote model. A resolved work item supplies the activity label (for example `Issue 134`, `PR 84`, or `APP-42`). Without one, the activity is unspecified. New prompts do not generate narratives; previously recorded narratives remain readable.
 - Concurrent repositories retain their full independent automatic intervals. Totals can exceed the OMP-active union; that is recorded evidence, not an error.
@@ -128,7 +128,7 @@ Every entry preserves its stable `id`, source kind, sanitized project and reposi
 - `unassigned`: no work item is known.
 - `ambiguous`: the prompt named multiple work items, so none was guessed.
 
-An attribution, branch, or worktree transition creates a new interval segment at observation time; Project Time never extends an existing interval across changed context. SQLite storage is internal: `entries` remains the v1 evidence contract. Valid legacy automatic JSON ledgers without the optional metadata still import unchanged, with their legacy attribution.
+A submitted work item applies to human evidence. It applies to agent evidence only when the agent starts working on the delivered prompt. An attribution, branch, or worktree transition creates a segment for each affected source without rewriting previous intervals. `entries` remains the v1 evidence contract; valid legacy automatic JSON ledgers still import unchanged.
 
 Billing mapping and copyable review-only drafts belong to [Harvest Worklog](https://github.com/klondikemarlen/harvest-worklog). Project Time never maps evidence to billing targets, calculates billable time, or writes Harvest data.
 
