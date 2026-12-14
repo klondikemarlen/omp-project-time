@@ -62,6 +62,8 @@ OMP reuses a mutable session manager across switches, including while old lifecy
 
 For human evidence, `input` with source `interactive` supplies an observation of a submission, not a provider delivery. The callback time is not an exact physical keypress timestamp. The extension captures the observed context before asynchronous processing; if the session changes before application, the stale observation must not be attributed to its replacement. A delivered message alone cannot establish human origin, including when its transcript role is `user`. Historical windows are not reconstructed.
 
+OMP 19.6.1 exposes the submitted text and images at this hook, not the eventual dispatch result. Project Time accepts ordinary prompts, image-only input and `/skill:name` submissions; command-shaped local input is not evidence of model work. A submission can be observed even if another extension later consumes it. Inputs that bypass this hook have no inferred human timestamp.
+
 `GitContextResolver` hashes the canonical worktree administrative directory and stores only the digest. Local worktrees share the repository's common-directory identity while retaining separate worktree identities. Optional GitHub lookup validates both the head branch and origin repository, caches successes and failures for one minute, and never converts an unavailable lookup into guessed PR metadata. The domain owns Jira extraction, provenance, and validation. SQLite's JSON entry storage needs no schema migration for these additive v1 fields.
 
 ## Persistence and Migration
