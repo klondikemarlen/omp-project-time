@@ -197,6 +197,87 @@ function supportsProjectOption(tokens) {
   );
 }
 
+function isInteractivePrompt(event) {
+  if (event.source !== "interactive") return false;
+  const text = event.text.trim();
+  if (text === "") return (event.images?.length ?? 0) > 0;
+  // The input hook runs before command dispatch and does not expose the command registry.
+  if (/^\/[^/\s:]+(?=[:\s]|$)/.test(text)) {
+    return /^\/skill:[^/\s:]+(?:\s|$)/.test(text);
+  }
+  if (text.startsWith("!")) return false;
+  if (/^\${1,2}[ \t\n\r]/.test(text)) return false;
+  return !/^\?(?!\?)\s*\S/.test(text);
+}
+
+function promptAttribution(association, current, git) {
+  let { workItem, workItemAttribution } = association;
+  if (workItemAttribution === "unassigned") {
+    if (
+      current?.workItem?.source === "user_provided" &&
+      gitContextKey(current.gitContext) === gitContextKey(git.gitContext)
+    ) {
+      workItem = current.workItem;
+      workItemAttribution = "carried_forward";
+    } else {
+      workItem = git.workItem;
+      workItemAttribution = git.workItemAttribution ?? "unassigned";
+    }
+  }
+  return {
+    activity: activityLabelForWorkItem(workItem),
+    workItem,
+    workItemAttribution,
+    gitContext: git.gitContext,
+  };
+}
+
+function attributionChanged(current, next) {
+  return (
+    current.activity !== next.activity ||
+    current.narrative !== next.narrative ||
+    workItemKey(current.workItem) !== workItemKey(next.workItem) ||
+    current.workItemAttribution !== next.workItemAttribution ||
+    gitContextKey(current.gitContext) !== gitContextKey(next.gitContext)
+  );
+}
+
+function refreshedAttribution(current, git) {
+  if (current === undefined) {
+    return {
+      ...git,
+      activity: activityLabelForWorkItem(git.workItem),
+      workItemAttribution: git.workItemAttribution ?? "unassigned",
+    };
+  }
+  const contextChanged =
+    gitContextKey(current.gitContext) !== gitContextKey(git.gitContext);
+  if (
+    !contextChanged &&
+    current.workItemAttribution !== "unassigned" &&
+    current.workItem?.source !== "active_branch" &&
+    current.workItem?.source !== "linked_pull_request"
+  ) {
+    return current;
+  }
+  const resetActivity =
+    workItemKey(current.workItem) !== workItemKey(git.workItem) ||
+    (contextChanged && current.gitContext !== undefined);
+  if (resetActivity) {
+    return {
+      ...git,
+      activity: activityLabelForWorkItem(git.workItem),
+      workItemAttribution: git.workItemAttribution ?? "unassigned",
+    };
+  }
+  return {
+    ...git,
+    activity: current.activity,
+    narrative: current.narrative,
+    workItemAttribution: git.workItemAttribution ?? "unassigned",
+  };
+}
+
 export class ProjectTimeRuntime {
   pi;
 
@@ -223,14 +304,13 @@ export class ProjectTimeRuntime {
   // Git lookups can outlive a later hook; apply observations in callback order.
   observations = Promise.resolve();
 
-  selectedSessionManager;
-
-  // Session managers are reused across switches, so keep the selected ID with its context.
   selectedContext;
 
   liveSnapshotCoordinator;
 
-  // Run ownership is independent of the expiring human-active status.
+  // Preparation can be cancelled. Apply only to an observed start, not to the open run.
+  pendingAgentPrompt;
+
   runningAgentSession;
 
   static refreshIntervalMs(config) {
@@ -328,7 +408,11 @@ export class ProjectTimeRuntime {
     this.sessionStateCoordinator = new SessionStateCoordinator(
       this.timeLogRecorder,
       (sessionId, customType, data) => {
-        if (sessionId === this.selectedSessionManager?.getSessionId()) {
+        const selected = this.selectedContext;
+        if (
+          selected !== undefined &&
+          this.isCurrentSession(selected.context, sessionId)
+        ) {
           this.pi.appendEntry(customType, data);
         }
       },
@@ -358,265 +442,100 @@ export class ProjectTimeRuntime {
         this.projectTimeArgumentCompletions(prefix),
       handler: async (args, ctx) => {
         const nowMs = Date.now();
-        if (isTopLevelSession(ctx.sessionManager)) {
-          this.selectSession(ctx, ctx.sessionManager.getSessionId());
+        if (this.selectedContext === undefined) {
+          this.observeCurrentSession(ctx, nowMs);
         }
-        if (!(await this.localDataReady(ctx))) return;
-        await this.observeInOrder(() =>
-          this.showCurrentStatus(args, ctx, nowMs),
-        );
+        await this.observeInOrder(async () => {
+          if (!(await this.localDataReady(ctx))) return;
+          await this.showCurrentStatus(args, ctx, nowMs);
+        });
       },
     });
-    this.pi.on("session_start", async (_event, ctx) => {
-      const nowMs = Date.now();
-      if (!isTopLevelSession(ctx.sessionManager)) return;
-      const sessionId = ctx.sessionManager.getSessionId();
-      this.selectSession(ctx, sessionId);
-      if (!(await this.localDataReady(ctx))) {
-        this.liveSnapshotCoordinator.emitUnavailable(
-          sessionId,
-          nowMs,
-          undefined,
-          ctx,
-        );
-        return;
-      }
-      await this.observeInOrder(async () => {
-        try {
-          await this.activateSession(ctx, nowMs, sessionId);
-        } catch {
-          this.liveSnapshotCoordinator.emitUnavailable(
-            sessionId,
-            Date.now(),
-            undefined,
-            ctx,
-          );
-          return;
-        }
-        await this.liveSnapshotCoordinator.publish(ctx, sessionId, Date.now());
-      });
-    });
-    this.pi.on("session_switch", async (_event, ctx) => {
-      const nowMs = Date.now();
-      if (!isTopLevelSession(ctx.sessionManager)) return;
-      const sessionId = ctx.sessionManager.getSessionId();
-      this.selectSession(ctx, sessionId);
-      if (!(await this.localDataReady(ctx))) {
-        this.liveSnapshotCoordinator.emitUnavailable(
-          sessionId,
-          nowMs,
-          undefined,
-          ctx,
-        );
-        return;
-      }
-      await this.observeInOrder(async () => {
-        try {
-          const previous = this.runningAgentSession;
-          if (previous !== undefined) {
-            await this.finishAgentRun(
-              previous.context,
-              previous.sessionId,
-              nowMs,
-            );
-            await this.sessionStateCoordinator.flush(
-              previous.sessionId,
-              (message) =>
-                previous.context.ui.notify(
-                  `Project Time log error: ${message}`,
-                  "error",
-                ),
-            );
-          }
-          await this.activateSession(ctx, nowMs, sessionId);
-        } catch {
-          this.liveSnapshotCoordinator.emitUnavailable(
-            sessionId,
-            Date.now(),
-            undefined,
-            ctx,
-          );
-          return;
-        }
-        await this.liveSnapshotCoordinator.publish(ctx, sessionId, Date.now());
-      });
+    this.pi.on("session_start", (_event, ctx) => this.observeSelection(ctx));
+    this.pi.on("session_switch", (_event, ctx) => this.observeSelection(ctx));
+    this.pi.on("input", async (event, ctx) => {
+      const atMs = Date.now();
+      if (!isInteractivePrompt(event)) return;
+      const observation = this.observeCurrentSession(ctx, atMs);
+      if (observation === undefined) return;
+      const association = resolveWorkItemAssociation(event.text);
+      await this.observeSessionEvent(observation, () =>
+        this.recordInteractiveInput(observation, association),
+      );
     });
     this.pi.on("before_agent_start", async (event, ctx) => {
-      const nowMs = Date.now();
-      if (!isTopLevelSession(ctx.sessionManager)) return;
-      const sessionId = ctx.sessionManager.getSessionId();
-      this.selectSession(ctx, sessionId);
-      let entries;
-      try {
-        entries = ctx.sessionManager.getEntries();
-      } catch {
-        this.liveSnapshotCoordinator.emitUnavailable(
-          sessionId,
-          nowMs,
-          undefined,
-          ctx,
-        );
-        return;
-      }
-      const observation = {
-        prompt: event.prompt,
-        context: ctx,
-        sessionId,
-        entries,
-        atMs: nowMs,
-      };
-      if (!(await this.localDataReady(ctx))) {
-        this.liveSnapshotCoordinator.emitUnavailable(
-          sessionId,
-          nowMs,
-          undefined,
-          ctx,
-        );
-        return;
-      }
-      await this.observeInOrder(() => this.recordPrompt(observation));
+      const atMs = Date.now();
+      const observation = this.observeCurrentSession(ctx, atMs);
+      if (observation === undefined) return;
+      const association = resolveWorkItemAssociation(event.prompt);
+      await this.observeInOrder(async () => {
+        this.pendingAgentPrompt = {
+          sessionId: observation.sessionId,
+          association,
+        };
+      });
     });
     this.pi.on("agent_start", async (_event, ctx) => {
-      const nowMs = Date.now();
-      if (!isTopLevelSession(ctx.sessionManager)) return;
-      const sessionId = ctx.sessionManager.getSessionId();
-      this.selectSession(ctx, sessionId);
-      const current = this.runningAgentSession;
-      const run =
-        current !== undefined && current.sessionId === sessionId
-          ? current
-          : { context: ctx, sessionId };
-      this.runningAgentSession = run;
-      if (!(await this.localDataReady(ctx))) {
-        this.liveSnapshotCoordinator.emitUnavailable(
-          sessionId,
-          nowMs,
-          undefined,
-          ctx,
-        );
-        return;
-      }
-      await this.observeInOrder(async () => {
-        if (this.runningAgentSession !== run) return;
-        this.timeLogRecorder.recordAgentStart(sessionId, nowMs);
-        await this.liveSnapshotCoordinator.publish(ctx, sessionId, Date.now());
+      const observation = this.observeCurrentSession(ctx, Date.now());
+      if (observation === undefined) return;
+      await this.observeSessionEvent(observation, () =>
+        this.startAgentRun(observation),
+      );
+    });
+    this.pi.on("turn_start", async (_event, ctx) => {
+      const observation = this.observeCurrentSession(ctx, Date.now());
+      if (observation === undefined) return;
+      await this.observeSessionEvent(observation, async () => {
+        const { sessionId } = observation;
+        if (this.runningAgentSession?.sessionId !== sessionId) return;
+        const association = this.takeAgentPrompt(sessionId);
+        if (association === undefined) return;
+        await this.settleObservedSession(observation, association);
       });
     });
     this.pi.on("turn_end", async (_event, ctx) => {
-      const nowMs = Date.now();
-      const run = this.runningAgentSession;
-      if (run === undefined) return;
-      if (!(await this.localDataReady(ctx))) {
-        this.liveSnapshotCoordinator.emitUnavailable(
-          run.sessionId,
-          nowMs,
-          undefined,
-          ctx,
-        );
-        return;
-      }
-      await this.observeInOrder(async () => {
-        if (this.runningAgentSession !== run) return;
-        try {
-          await this.settleCurrentTurn(run.context, run.sessionId, nowMs);
-        } catch {
-          this.liveSnapshotCoordinator.emitUnavailable(
-            run.sessionId,
-            Date.now(),
-            undefined,
-            run.context,
-          );
+      const observation = this.observeRunBoundary(ctx, Date.now());
+      if (observation === undefined) return;
+      await this.observeSessionEvent(observation, async () => {
+        if (this.runningAgentSession?.sessionId !== observation.sessionId)
           return;
-        }
-        await this.liveSnapshotCoordinator.publish(
-          run.context,
-          run.sessionId,
-          Date.now(),
-        );
+        await this.settleObservedSession(observation);
       });
     });
     this.pi.on("agent_end", async (event, ctx) => {
-      const nowMs = Date.now();
-      const run = this.runningAgentSession;
-      if (run === undefined) return;
-      if (!(await this.localDataReady(ctx))) {
-        this.liveSnapshotCoordinator.emitUnavailable(
-          run.sessionId,
-          nowMs,
-          undefined,
-          ctx,
-        );
-        return;
-      }
-      await this.observeInOrder(async () => {
-        if (this.runningAgentSession !== run) return;
-        try {
-          if (event.willContinue === true) {
-            await this.liveSnapshotCoordinator.publish(
-              run.context,
-              run.sessionId,
-              Date.now(),
-            );
-            return;
-          }
-          await this.finishAgentRun(run.context, run.sessionId, nowMs);
-        } catch {
-          this.liveSnapshotCoordinator.emitUnavailable(
+      const observation = this.observeRunBoundary(ctx, Date.now());
+      if (observation === undefined) return;
+      const willContinue = event.willContinue === true;
+      await this.observeSessionEvent(observation, async () => {
+        const run = this.runningAgentSession;
+        if (run?.sessionId !== observation.sessionId) return;
+        if (willContinue) {
+          run.willContinue = true;
+          await this.liveSnapshotCoordinator.publish(
+            ctx,
             run.sessionId,
             Date.now(),
-            undefined,
-            run.context,
           );
           return;
         }
-        await this.liveSnapshotCoordinator.publish(
-          run.context,
-          run.sessionId,
-          Date.now(),
-        );
+        await this.finishAgentRun(observation);
+        await this.settleObservedSession(observation);
       });
     });
     this.pi.on("session_shutdown", async (_event, ctx) => {
-      const nowMs = Date.now();
-      const sessionId = ctx.sessionManager.getSessionId();
-      if (!(await this.localDataReady(ctx))) {
-        this.liveSnapshotCoordinator.emitUnavailable(
-          sessionId,
-          Date.now(),
-          undefined,
-          ctx,
+      const observation = this.observeRunBoundary(ctx, Date.now());
+      if (observation === undefined) return;
+      const selected = this.selectedContext;
+      try {
+        await this.observeSessionEvent(observation, () =>
+          this.closeSession(observation),
         );
-        if (this.selectedContext?.sessionId === sessionId) {
-          this.selectedContext.active = false;
+      } finally {
+        if (selected === this.selectedContext && selected !== undefined) {
+          this.liveSnapshotCoordinator.releaseSession(observation.sessionId);
+          selected.active = false;
         }
-        this.liveSnapshotCoordinator.releaseSession(sessionId);
-        return;
       }
-      await this.observeInOrder(async () => {
-        const run = this.runningAgentSession;
-        const endingSessionId = run?.sessionId ?? sessionId;
-        const endingContext = run?.context ?? ctx;
-        try {
-          await this.shutdownSession(endingContext, nowMs, endingSessionId);
-          await this.liveSnapshotCoordinator.publish(
-            endingContext,
-            endingSessionId,
-            Date.now(),
-          );
-        } catch {
-          this.liveSnapshotCoordinator.emitUnavailable(
-            endingSessionId,
-            Date.now(),
-            undefined,
-            endingContext,
-          );
-        } finally {
-          this.liveSnapshotCoordinator.releaseSession(endingSessionId);
-          if (this.selectedContext?.sessionId === endingSessionId) {
-            this.selectedContext.active = false;
-          }
-        }
-      });
     });
   }
 
@@ -638,14 +557,114 @@ export class ProjectTimeRuntime {
     }
   }
 
-  selectSession(ctx, sessionId) {
-    this.liveSnapshotCoordinator.selectSession(sessionId);
-    this.selectedSessionManager = ctx.sessionManager;
-    this.selectedContext = {
-      active: true,
+  captureSession(ctx, atMs) {
+    if (!isTopLevelSession(ctx.sessionManager)) return undefined;
+    const sessionId = ctx.sessionManager.getSessionId();
+    let entries;
+    try {
+      entries = ctx.sessionManager.getEntries();
+    } catch {
+      this.liveSnapshotCoordinator.emitUnavailable(
+        sessionId,
+        atMs,
+        undefined,
+        ctx,
+      );
+      return undefined;
+    }
+    return {
       context: ctx,
       sessionId,
+      cwd: ctx.cwd,
+      entries,
+      atMs,
     };
+  }
+
+  observeCurrentSession(ctx, atMs) {
+    const selected = this.selectedContext;
+    if (
+      selected !== undefined &&
+      !this.isCurrentSession(ctx, selected.sessionId)
+    ) {
+      return undefined;
+    }
+    const observation = this.captureSession(ctx, atMs);
+    if (observation === undefined) return undefined;
+    if (selected === undefined) {
+      this.selectSession(observation);
+    } else {
+      selected.context = ctx;
+      selected.observation = observation;
+    }
+    return observation;
+  }
+
+  observeRunBoundary(ctx, atMs) {
+    const selected = this.selectedContext;
+    // OMP can rebind the manager before emitting the old session's terminal callbacks.
+    if (
+      selected?.active &&
+      selected.context.sessionManager === ctx.sessionManager &&
+      selected.sessionId !== ctx.sessionManager.getSessionId()
+    ) {
+      return { ...selected.observation, atMs };
+    }
+    return this.observeCurrentSession(ctx, atMs);
+  }
+
+  selectSession(observation) {
+    this.liveSnapshotCoordinator.selectSession(observation.sessionId);
+    this.selectedContext = {
+      active: true,
+      context: observation.context,
+      sessionId: observation.sessionId,
+      observation,
+    };
+  }
+
+  async observeSelection(ctx) {
+    const observation = this.captureSession(ctx, Date.now());
+    if (observation === undefined) return;
+    const previous = this.selectedContext;
+    this.selectSession(observation);
+    await this.observeSessionEvent(observation, async () => {
+      if (
+        previous?.active === true &&
+        previous.sessionId !== observation.sessionId
+      ) {
+        await this.closeSession({
+          ...previous.observation,
+          atMs: observation.atMs,
+        });
+      }
+      await this.settleObservedSession(observation);
+    });
+  }
+
+  observeSessionEvent(observation, observe) {
+    return this.observeInOrder(async () => {
+      const { context, sessionId, atMs } = observation;
+      if (!(await this.localDataReady(context))) {
+        this.liveSnapshotCoordinator.emitUnavailable(
+          sessionId,
+          atMs,
+          undefined,
+          context,
+        );
+        return;
+      }
+      try {
+        await observe();
+      } catch {
+        this.liveSnapshotCoordinator.emitUnavailable(
+          sessionId,
+          Date.now(),
+          undefined,
+          context,
+        );
+      }
+    });
   }
 
   isCurrentSession(ctx, sessionId) {
@@ -654,7 +673,7 @@ export class ProjectTimeRuntime {
       selected !== undefined &&
       selected.active &&
       selected.sessionId === sessionId &&
-      selected.context.sessionManager.getSessionId() === sessionId &&
+      ctx.sessionManager === selected.context.sessionManager &&
       ctx.sessionManager.getSessionId() === sessionId
     );
   }
@@ -718,18 +737,18 @@ export class ProjectTimeRuntime {
     }
     const config = await this.loadConfigForStatus(ctx);
     if (config === undefined) return;
-    const sessionId = ctx.sessionManager.getSessionId();
+    const observation = this.captureSession(ctx, nowMs);
+    if (observation === undefined) return;
     const sessionName = ctx.sessionManager.getSessionName?.();
-    const settledState = await this.settleWithGitContext({
+    const git = await this.resolveGitAttribution(observation.cwd);
+    this.observeAgentAttribution(observation, git);
+    const settledState = await this.settleHumanGitContext(
+      observation,
       config,
-      cwd: ctx.cwd,
-      entries: ctx.sessionManager.getEntries(),
-      nowMs,
-      sessionId,
-      notifyTimeLogError: (message) =>
-        ctx.ui.notify(`Project Time log error: ${message}`, "error"),
-    });
-    const currentProject = (await resolveGitRepository(ctx.cwd))?.project;
+      git,
+    );
+    const currentProject = (await resolveGitRepository(observation.cwd))
+      ?.project;
     ctx.ui.notify(
       dashboardText(settledState, config, currentProject, sessionName),
       "info",
@@ -786,298 +805,222 @@ export class ProjectTimeRuntime {
 
   async activateSession(ctx, nowMs, sessionId) {
     if (!this.isCurrentSession(ctx, sessionId)) return;
-    const config = await this.loadConfigForStatus(ctx);
+    const observation = this.captureSession(ctx, nowMs);
+    if (observation === undefined) return;
+    await this.settleObservedSession(observation);
+  }
+
+  async recordInteractiveInput(observation, association) {
+    const { context, sessionId, cwd, entries } = observation;
+    const config = await this.loadConfigForStatus(context, cwd);
     if (config === undefined) {
-      this.clearActiveStatus(ctx);
-      this.liveSnapshotCoordinator.emitUnavailable(
-        sessionId,
-        nowMs,
-        undefined,
-        ctx,
-      );
+      this.showUnavailable(observation);
       return;
     }
-    if (!this.isCurrentSession(ctx, sessionId)) return;
-    if (!isTopLevelSession(ctx.sessionManager)) return;
-    const settledState = await this.settleWithGitContext({
-      config,
-      cwd: ctx.cwd,
-      entries: ctx.sessionManager.getEntries(),
-      nowMs,
+    const update = this.sessionUpdate(observation, config);
+    const git = await this.resolveGitAttribution(update.cwd);
+    this.observeAgentAttribution(observation, git);
+    const current = this.sessionStateCoordinator.stateFor(sessionId, entries);
+    const next = promptAttribution(association, current, git);
+    if (attributionChanged(current, next)) {
+      await this.setHumanAttribution(update, next);
+    }
+    const state = await this.sessionStateCoordinator.recordPrompt(update);
+    await this.publishObservedState(observation, state, config);
+  }
+
+  async startAgentRun(observation) {
+    const { sessionId, cwd, atMs } = observation;
+    const current = this.runningAgentSession;
+    const continuation =
+      current?.sessionId === sessionId && current.willContinue;
+    this.runningAgentSession = {
       sessionId,
-      notifyTimeLogError: (message) =>
-        ctx.ui.notify(`Project Time log error: ${message}`, "error"),
+      willContinue: false,
+    };
+    this.timeLogRecorder.recordAgentStart(sessionId, cwd, atMs, {
+      continuation,
     });
-    this.rememberActiveSession(ctx, sessionId, settledState);
-    if (settledState.activeUntilMs === undefined) {
-      this.clearActiveStatus(ctx);
-      return;
-    }
-    this.liveSnapshotCoordinator.renderStatus(
-      ctx,
-      sessionId,
-      settledState,
-      config,
+    await this.settleObservedSession(
+      observation,
+      this.takeAgentPrompt(sessionId),
     );
   }
 
-  async recordPrompt(observation) {
-    const {
-      prompt,
-      context: ctx,
-      sessionId,
-      entries,
-      atMs: promptAtMs,
-    } = observation;
-    if (!this.isCurrentSession(ctx, sessionId)) return;
-    const config = await this.loadConfigForStatus(ctx);
-    if (config === undefined) {
-      this.clearActiveStatus(ctx);
-      this.liveSnapshotCoordinator.emitUnavailable(
-        sessionId,
-        promptAtMs,
-        undefined,
-        ctx,
-      );
+  takeAgentPrompt(sessionId) {
+    const prompt = this.pendingAgentPrompt;
+    if (prompt?.sessionId !== sessionId) return undefined;
+    this.pendingAgentPrompt = undefined;
+    return prompt.association;
+  }
+
+  observeAgentAttribution(observation, git, association) {
+    const { context, sessionId, cwd, atMs } = observation;
+    const current = this.timeLogRecorder.agentAttributionFor(sessionId);
+    if (
+      current === undefined &&
+      this.runningAgentSession?.sessionId !== sessionId
+    ) {
       return;
     }
-    if (!this.isCurrentSession(ctx, sessionId)) return;
-    const previous = this.runningAgentSession;
-    if (previous !== undefined) {
-      // A new prompt is not evidence of when an unobserved previous run ended.
-      await this.timeLogRecorder.flush(previous.sessionId, (message) =>
-        previous.context.ui.notify(
+    let next;
+    if (association === undefined) {
+      next = refreshedAttribution(current, git);
+    } else {
+      next = promptAttribution(association, current, git);
+    }
+    if (next === current) return;
+    this.timeLogRecorder.recordAgentActivity(
+      sessionId,
+      cwd,
+      atMs,
+      next,
+      (message) =>
+        context.ui.notify(`Project Time log error: ${message}`, "error"),
+    );
+  }
+
+  async resolveGitAttribution(cwd) {
+    const repository = await this.timeLogRecorder.repositoryFor(cwd);
+    return this.gitContextResolver.resolve(cwd, repository);
+  }
+
+  sessionUpdate(observation, config) {
+    return {
+      config,
+      cwd: observation.cwd,
+      entries: observation.entries,
+      nowMs: observation.atMs,
+      sessionId: observation.sessionId,
+      notifyTimeLogError: (message) =>
+        observation.context.ui.notify(
           `Project Time log error: ${message}`,
           "error",
         ),
-      );
-    }
-    if (this.runningAgentSession === previous)
-      this.runningAgentSession = undefined;
-    const update = {
-      config,
-      cwd: ctx.cwd,
-      entries,
-      nowMs: promptAtMs,
-      sessionId,
-      notifyTimeLogError: (message) =>
-        ctx.ui.notify(`Project Time log error: ${message}`, "error"),
     };
-    const repository = await this.timeLogRecorder.repositoryFor(ctx.cwd);
-    const git = await this.gitContextResolver.resolve(ctx.cwd, repository);
-    if (!this.isCurrentSession(ctx, sessionId)) return;
-    const currentState = this.sessionStateCoordinator.stateFor(
-      update.sessionId,
-      update.entries,
-    );
-    const sameGitContext =
-      gitContextKey(currentState.gitContext) === gitContextKey(git.gitContext);
-    const explicitOrCarried = resolveWorkItemAssociation(
-      prompt,
-      sameGitContext && currentState.workItem?.source === "user_provided"
-        ? currentState.workItem
-        : undefined,
-    );
-    const { workItem, workItemAttribution } =
-      explicitOrCarried.workItemAttribution === "unassigned"
-        ? {
-            workItem: git.workItem,
-            workItemAttribution: git.workItemAttribution ?? "unassigned",
-          }
-        : explicitOrCarried;
-    const activity = activityLabelForWorkItem(workItem);
-    const stateChanged =
-      currentState.activity !== activity ||
-      currentState.narrative !== undefined ||
-      workItemKey(currentState.workItem) !== workItemKey(workItem) ||
-      currentState.workItemAttribution !== workItemAttribution ||
-      !sameGitContext;
-    if (stateChanged) {
-      await this.sessionStateCoordinator.setActivity(
-        update,
-        activity,
-        undefined,
-        workItem,
-        workItemAttribution,
-        git.gitContext,
-      );
-    }
-    const nextState = await this.sessionStateCoordinator.recordPrompt(update);
-    this.liveSnapshotCoordinator.renderStatus(
-      ctx,
-      sessionId,
-      nextState,
-      config,
-    );
-    await this.liveSnapshotCoordinator.publish(ctx, sessionId, Date.now());
   }
 
-  async settleWithGitContext(update) {
-    const repository = await this.timeLogRecorder.repositoryFor(update.cwd);
-    const git = await this.gitContextResolver.resolve(update.cwd, repository);
+  setHumanAttribution(update, next) {
+    return this.sessionStateCoordinator.setActivity(
+      update,
+      next.activity,
+      next.narrative,
+      next.workItem,
+      next.workItemAttribution,
+      next.gitContext,
+    );
+  }
+
+  settleHumanGitContext(observation, config, git) {
+    const update = this.sessionUpdate(observation, config);
     const current = this.sessionStateCoordinator.stateFor(
       update.sessionId,
       update.entries,
     );
-    const contextChanged =
-      gitContextKey(current.gitContext) !== gitContextKey(git.gitContext);
-    const refreshAssociation =
-      contextChanged ||
-      current.workItemAttribution === "unassigned" ||
-      current.workItem?.source === "active_branch" ||
-      current.workItem?.source === "linked_pull_request";
-    const workItem = refreshAssociation ? git.workItem : current.workItem;
-    const attribution = refreshAssociation
-      ? (git.workItemAttribution ?? "unassigned")
-      : current.workItemAttribution;
-    const workItemChanged =
-      workItemKey(current.workItem) !== workItemKey(workItem);
-    if (
-      !contextChanged &&
-      !workItemChanged &&
-      current.workItemAttribution === attribution
-    ) {
-      return this.sessionStateCoordinator.settle(update);
+    const next = refreshedAttribution(current, git);
+    if (attributionChanged(current, next)) {
+      return this.setHumanAttribution(update, next);
     }
-    let activity = current.activity;
-    let narrative = current.narrative;
-    if (
-      workItemChanged ||
-      (contextChanged && current.gitContext !== undefined)
-    ) {
-      activity = activityLabelForWorkItem(workItem);
-      narrative = undefined;
-    }
-    return this.sessionStateCoordinator.setActivity(
-      update,
-      activity,
-      narrative,
-      workItem,
-      attribution,
-      git.gitContext,
-    );
+    return this.sessionStateCoordinator.settle(update);
   }
 
-  async settleCurrentTurn(
-    ctx,
-    sessionId = ctx.sessionManager.getSessionId(),
-    nowMs = Date.now(),
-  ) {
-    if (!isTopLevelSession(ctx.sessionManager)) return;
-    const config = await this.loadConfigForStatus(ctx);
+  async settleObservedSession(observation, deliveredPrompt) {
+    const { context, cwd } = observation;
+    const git = await this.resolveGitAttribution(cwd);
+    this.observeAgentAttribution(observation, git, deliveredPrompt);
+    const config = await this.loadConfigForStatus(context, cwd);
     if (config === undefined) {
-      this.clearActiveStatus(ctx);
+      this.showUnavailable(observation);
       return;
     }
-    const settledState = await this.settleWithGitContext({
-      config,
-      cwd: ctx.cwd,
-      entries: ctx.sessionManager.getEntries(),
-      nowMs,
+    const state = await this.settleHumanGitContext(observation, config, git);
+    await this.publishObservedState(observation, state, config);
+  }
+
+  showUnavailable(observation) {
+    const { context, sessionId, atMs } = observation;
+    if (!this.isCurrentSession(context, sessionId)) return;
+    this.clearActiveStatus(context);
+    this.liveSnapshotCoordinator.emitUnavailable(
       sessionId,
-      notifyTimeLogError: (message) =>
-        ctx.ui.notify(`Project Time log error: ${message}`, "error"),
-    });
-    this.rememberActiveSession(ctx, sessionId, settledState);
+      atMs,
+      undefined,
+      context,
+    );
+  }
+
+  async publishObservedState(observation, state, config) {
+    const { context, sessionId } = observation;
+    if (!this.isCurrentSession(context, sessionId)) return;
+    this.rememberActiveSession(sessionId, state);
     this.liveSnapshotCoordinator.renderStatus(
-      ctx,
+      context,
       sessionId,
-      settledState,
+      state,
       config,
     );
+    await this.liveSnapshotCoordinator.publish(context, sessionId, Date.now());
   }
 
-  async finishAgentRun(
-    ctx,
-    sessionId = ctx.sessionManager.getSessionId(),
-    endAtMs = Date.now(),
-  ) {
-    if (!isTopLevelSession(ctx.sessionManager)) return;
-    if (this.runningAgentSession?.sessionId === sessionId) {
-      this.timeLogRecorder.recordAgentTurnEnd(sessionId, endAtMs, (message) =>
-        ctx.ui.notify(`Project Time log error: ${message}`, "error"),
-      );
-      this.runningAgentSession = undefined;
+  async finishAgentRun(observation) {
+    const { context, sessionId, atMs } = observation;
+    if (this.pendingAgentPrompt?.sessionId === sessionId) {
+      this.pendingAgentPrompt = undefined;
     }
-    await this.settleCurrentTurn(ctx, sessionId, endAtMs);
+    if (this.runningAgentSession?.sessionId !== sessionId) return;
+    this.runningAgentSession = undefined;
+    this.timeLogRecorder.recordAgentTurnEnd(sessionId, atMs, (message) =>
+      context.ui.notify(`Project Time log error: ${message}`, "error"),
+    );
     await this.timeLogRecorder.drain(sessionId, (message) =>
-      ctx.ui.notify(`Project Time log error: ${message}`, "error"),
+      context.ui.notify(`Project Time log error: ${message}`, "error"),
     );
   }
 
-  async shutdownSession(ctx, nowMs, sessionId) {
-    if (isTopLevelSession(ctx.sessionManager)) {
-      await this.finishAgentRun(ctx, sessionId, nowMs);
-    }
-    await this.sessionStateCoordinator.flush(sessionId, (message) =>
-      ctx.ui.notify(`Project Time log error: ${message}`, "error"),
-    );
-    if (this.runtimeState.activeSessionId === sessionId) {
-      this.clearActiveStatus(ctx);
-      return;
-    }
-    if (this.selectedContext?.sessionId === sessionId) {
-      clearStatus(ctx);
+  async closeSession(observation) {
+    const { context, sessionId } = observation;
+    try {
+      await this.finishAgentRun(observation);
+      await this.settleObservedSession(observation);
+    } finally {
+      await this.sessionStateCoordinator.flush(sessionId, (message) =>
+        context.ui.notify(`Project Time log error: ${message}`, "error"),
+      );
+      if (this.isCurrentSession(context, sessionId)) {
+        this.clearActiveStatus(context);
+      } else if (this.runtimeState.activeSessionId === sessionId) {
+        this.runtimeState.activeSessionId = undefined;
+      }
     }
   }
 
   async refreshActiveStatus(nowMs) {
-    const activeContext =
-      this.runtimeState.activeContext ?? this.runningAgentSession?.context;
-    const activeSessionId =
-      this.runtimeState.activeSessionId ?? this.runningAgentSession?.sessionId;
-    if (activeContext === undefined || activeSessionId === undefined) {
-      const selected = this.selectedContext;
-      if (
-        selected?.active === true &&
-        this.isCurrentSession(selected.context, selected.sessionId)
-      ) {
-        await this.liveSnapshotCoordinator.publish(
-          selected.context,
-          selected.sessionId,
-          nowMs,
-        );
-      }
+    const selected = this.selectedContext;
+    if (selected === undefined)
+      return ProjectTimeRuntime.defaultRefreshIntervalMs;
+    const { context, sessionId } = selected;
+    if (!this.isCurrentSession(context, sessionId)) {
       return ProjectTimeRuntime.defaultRefreshIntervalMs;
     }
-    if (!this.isCurrentSession(activeContext, activeSessionId)) {
+    if (
+      this.runtimeState.activeSessionId !== sessionId &&
+      this.runningAgentSession?.sessionId !== sessionId
+    ) {
+      await this.liveSnapshotCoordinator.publish(context, sessionId, nowMs);
       return ProjectTimeRuntime.defaultRefreshIntervalMs;
     }
-    const config = await this.loadConfigForStatus(activeContext);
+    const observation = this.captureSession(context, nowMs);
+    if (observation === undefined)
+      return ProjectTimeRuntime.defaultRefreshIntervalMs;
+    const config = await this.loadConfigForStatus(context, observation.cwd);
     if (config === undefined) {
-      this.clearActiveStatus(activeContext);
-      this.liveSnapshotCoordinator.emitUnavailable(
-        activeSessionId,
-        nowMs,
-        undefined,
-        activeContext,
-      );
+      this.showUnavailable(observation);
       return ProjectTimeRuntime.defaultRefreshIntervalMs;
     }
-    const settledState = await this.settleWithGitContext({
-      config,
-      cwd: activeContext.cwd,
-      entries: activeContext.sessionManager.getEntries(),
-      nowMs,
-      sessionId: activeSessionId,
-      notifyTimeLogError: (message) =>
-        activeContext.ui.notify(`Project Time log error: ${message}`, "error"),
-    });
-    if (!this.isCurrentSession(activeContext, activeSessionId)) {
-      return ProjectTimeRuntime.defaultRefreshIntervalMs;
-    }
-    this.rememberActiveSession(activeContext, activeSessionId, settledState);
-    this.liveSnapshotCoordinator.renderStatus(
-      activeContext,
-      activeSessionId,
-      settledState,
-      config,
-    );
-    await this.liveSnapshotCoordinator.publish(
-      activeContext,
-      activeSessionId,
-      Date.now(),
-    );
+    const git = await this.resolveGitAttribution(observation.cwd);
+    this.observeAgentAttribution(observation, git);
+    const state = await this.settleHumanGitContext(observation, config, git);
+    await this.publishObservedState(observation, state, config);
     return ProjectTimeRuntime.refreshIntervalMs(config);
   }
 
@@ -1086,10 +1029,14 @@ export class ProjectTimeRuntime {
     const timer = setTimeout(async () => {
       this.runtimeState.refreshTimer = undefined;
       const nowMs = Date.now();
+      const selected = this.selectedContext;
       try {
-        const nextWaitMs = await this.observeInOrder(() =>
-          this.refreshActiveStatus(nowMs),
-        );
+        const nextWaitMs = await this.observeInOrder(async () => {
+          if (selected !== this.selectedContext) {
+            return ProjectTimeRuntime.defaultRefreshIntervalMs;
+          }
+          return this.refreshActiveStatus(nowMs);
+        });
         this.scheduleNextRefresh(nextWaitMs);
       } catch (error) {
         this.reportUnexpectedRefreshError(error);
@@ -1101,33 +1048,26 @@ export class ProjectTimeRuntime {
   }
 
   reportUnexpectedRefreshError(error) {
-    const activeContext =
-      this.runtimeState.activeContext ?? this.runningAgentSession?.context;
-    const activeSessionId =
-      this.runtimeState.activeSessionId ?? this.runningAgentSession?.sessionId;
-    if (
-      activeContext === undefined ||
-      activeSessionId === undefined ||
-      !this.isCurrentSession(activeContext, activeSessionId)
-    ) {
-      return;
-    }
-    activeContext.ui.notify(
+    const selected = this.selectedContext;
+    if (selected === undefined) return;
+    const { context, sessionId } = selected;
+    if (!this.isCurrentSession(context, sessionId)) return;
+    context.ui.notify(
       `Project Time refresh error: ${errorMessage(error)}`,
       "error",
     );
     this.liveSnapshotCoordinator.emitUnavailable(
-      activeSessionId,
+      sessionId,
       Date.now(),
       undefined,
-      activeContext,
+      context,
     );
-    this.clearActiveStatus(activeContext);
+    this.clearActiveStatus(context);
   }
 
-  async loadConfigForStatus(ctx) {
+  async loadConfigForStatus(ctx, cwd = ctx.cwd) {
     try {
-      return await this.loadConfig(ctx.cwd);
+      return await this.loadConfig(cwd);
     } catch (error) {
       ctx.ui.notify(
         `Project Time config error: ${errorMessage(error)}`,
@@ -1137,19 +1077,16 @@ export class ProjectTimeRuntime {
     }
   }
 
-  rememberActiveSession(ctx, sessionId, state) {
+  rememberActiveSession(sessionId, state) {
     if (state.activeUntilMs === undefined) {
-      this.runtimeState.activeContext = undefined;
       this.runtimeState.activeSessionId = undefined;
       return;
     }
-    this.runtimeState.activeContext = ctx;
     this.runtimeState.activeSessionId = sessionId;
   }
 
   clearActiveStatus(ctx) {
     clearStatus(ctx);
-    this.runtimeState.activeContext = undefined;
     this.runtimeState.activeSessionId = undefined;
   }
 }

@@ -26,33 +26,27 @@ export class SessionStateCoordinator {
   }
 
   async recordPrompt(update) {
-    const stateBeforePrompt = {
-      ...this.stateFor(update.sessionId, update.entries),
-    };
+    const stateBeforePrompt = this.stateFor(update.sessionId, update.entries);
     const state = recordProjectTimePrompt(
       stateBeforePrompt,
       update.nowMs,
       update.config,
     );
     this.recordTimeLogSettlement(update, stateBeforePrompt, state);
-    this.timeLogRecorder.recordPromptStart(
+    this.timeLogRecorder.recordHumanPromptStart(
       update.sessionId,
       update.cwd,
       update.nowMs,
-      state.activity,
-      state.narrative,
-      state.workItem,
-      state.workItemAttribution,
-      state.gitContext,
     );
     this.persist(update.sessionId, state);
     return state;
   }
 
   async settle(update) {
-    const stateBeforeSettlement = {
-      ...this.stateFor(update.sessionId, update.entries),
-    };
+    const stateBeforeSettlement = this.stateFor(
+      update.sessionId,
+      update.entries,
+    );
     const state = settleProjectTimeState(stateBeforeSettlement, update.nowMs);
     this.recordTimeLogSettlement(update, stateBeforeSettlement, state);
     this.persist(update.sessionId, state);
@@ -67,9 +61,10 @@ export class SessionStateCoordinator {
     workItemAttribution,
     gitContext,
   ) {
-    const stateBeforeSettlement = {
-      ...this.stateFor(update.sessionId, update.entries),
-    };
+    const stateBeforeSettlement = this.stateFor(
+      update.sessionId,
+      update.entries,
+    );
     const settledState = settleProjectTimeState(
       stateBeforeSettlement,
       update.nowMs,
@@ -84,16 +79,7 @@ export class SessionStateCoordinator {
       update.nowMs,
       gitContext,
     );
-    this.timeLogRecorder.recordActivityChange(
-      update.sessionId,
-      update.nowMs,
-      activity,
-      narrative,
-      update.notifyTimeLogError,
-      workItem,
-      workItemAttribution,
-      gitContext,
-    );
+    this.timeLogRecorder.recordHumanRepository(update.sessionId, update.cwd);
     this.persist(update.sessionId, state);
     return state;
   }
