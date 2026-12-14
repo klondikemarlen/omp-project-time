@@ -33,6 +33,8 @@ type FixtureOptions = {
   captureRefreshTimers?: boolean;
 };
 
+const liveStatusPrompt = "Review the live status contract.";
+
 async function createFixture(t: TestContext, options: FixtureOptions = {}) {
   const directory = await mkdtemp(path.join(tmpdir(), "project-time-live-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -174,10 +176,7 @@ async function createFixture(t: TestContext, options: FixtureOptions = {}) {
       if (handler === undefined) {
         throw new Error(`Missing lifecycle handler: ${event}`);
       }
-      await handler(
-        { type: event, prompt: "Review the live status contract.", ...extra } as never,
-        ctx,
-      );
+      await handler({ type: event, ...extra } as never, ctx);
     },
     async request(data: unknown) {
       await Promise.all(
@@ -407,7 +406,11 @@ test("when ongoing clocks cross local midnight, clips each source at local midni
 
   // Act
   await fixture.emit("session_start", fixture.context);
-  await fixture.emit("before_agent_start", fixture.context);
+  await fixture.emit("input", fixture.context, {
+    source: "interactive",
+    text: liveStatusPrompt,
+  });
+  await fixture.emit("before_agent_start", fixture.context, { prompt: liveStatusPrompt });
   await fixture.emit("agent_start", fixture.context);
   const observedAtMs = dayStartAtMs + 10_000;
   fixture.setNow(observedAtMs);
@@ -505,7 +508,11 @@ test("when both activity clocks stop before midnight, refreshes the selected ses
 
   // Act
   await fixture.emit("session_start", fixture.context);
-  await fixture.emit("before_agent_start", fixture.context);
+  await fixture.emit("input", fixture.context, {
+    source: "interactive",
+    text: liveStatusPrompt,
+  });
+  await fixture.emit("before_agent_start", fixture.context, { prompt: liveStatusPrompt });
   await fixture.emit("agent_start", fixture.context);
   fixture.setNow(dayStartAtMs - 5_000);
   await fixture.emit("agent_end", fixture.context);
@@ -610,7 +617,8 @@ test("when an agent run outlasts the human window, refreshes agent totals", asyn
 
   // Act
   await fixture.emit("session_start", ctx);
-  await fixture.emit("before_agent_start", ctx);
+  await fixture.emit("input", ctx, { source: "interactive", text: liveStatusPrompt });
+  await fixture.emit("before_agent_start", ctx, { prompt: liveStatusPrompt });
   await fixture.emit("agent_start", ctx);
   fixture.setNow(1_060_000);
   await fixture.emit("turn_end", ctx);
@@ -639,7 +647,7 @@ test("when a session switch releases Worklog presentation, only the selected ses
   const fixture = await createFixture(t, { activeWindowMinutes: 5 });
   const ctx = fixture.context;
   await fixture.emit("session_start", ctx);
-  await fixture.emit("before_agent_start", ctx);
+  await fixture.emit("input", ctx, { source: "interactive", text: liveStatusPrompt });
   const initialStatus = fixture.statuses.at(-1);
 
   // Act
@@ -647,13 +655,13 @@ test("when a session switch releases Worklog presentation, only the selected ses
   const statusAfterWorklogRequest = fixture.statuses.at(-1);
   fixture.setSessionId("next-session");
   await fixture.emit("session_switch", ctx);
-  await fixture.emit("before_agent_start", ctx);
+  await fixture.emit("input", ctx, { source: "interactive", text: liveStatusPrompt });
   const nextSessionStatus = fixture.statuses.at(-1);
   await fixture.request({ sessionId: "current" });
   const statusAfterStaleRequest = fixture.statuses.at(-1);
   fixture.setSessionId("current");
   await fixture.emit("session_switch", ctx);
-  await fixture.emit("before_agent_start", ctx);
+  await fixture.emit("input", ctx, { source: "interactive", text: liveStatusPrompt });
   const statusAfterReturning = fixture.statuses.at(-1);
 
   // Assert

@@ -95,10 +95,10 @@ async function createFixture(
     at(atMs: number) {
       nowMs = atMs;
     },
-    async emit(name: string, prompt = "Continue the work.") {
+    async emit(name: string, fields: Record<string, unknown> = {}) {
       const handler = handlers.get(name);
       if (handler === undefined) throw new Error(`Missing handler: ${name}`);
-      await handler({ type: name, prompt } as never, ctx);
+      await handler({ type: name, ...fields } as never, ctx);
     },
   };
 }
@@ -139,7 +139,9 @@ test("when a branch changes during a run, both clocks retain separate immutable 
   const fixture = await createFixture(t);
 
   // Act
-  await fixture.emit("before_agent_start");
+  const text = "Continue the work.";
+  await fixture.emit("input", { source: "interactive", text });
+  await fixture.emit("before_agent_start", { prompt: text });
   await fixture.emit("agent_start");
   fixture.at(1_020_000);
   await fixture.emit("turn_end");
@@ -227,7 +229,7 @@ test("when an explicit ticket is followed by an unrelated branch, the old ticket
   const fixture = await createFixture(t);
 
   // Act
-  await fixture.emit("before_agent_start", "Review issue #134.");
+  await fixture.emit("before_agent_start", { prompt: "Review issue #134." });
   await fixture.emit("agent_start");
   fixture.at(1_010_000);
   await fixture.emit("agent_end");
@@ -240,7 +242,7 @@ test("when an explicit ticket is followed by an unrelated branch, the old ticket
     "OPS-7/cleanup",
   ]);
   fixture.at(1_020_000);
-  await fixture.emit("before_agent_start");
+  await fixture.emit("before_agent_start", { prompt: "Continue the work." });
   await fixture.emit("agent_start");
   fixture.at(1_030_000);
   await fixture.emit("agent_end");
@@ -279,7 +281,7 @@ test("when an explicit ticket is followed by an unrelated branch, the old ticket
   ]);
 });
 
-test("when a prompt names a ticket on a Jira branch, explicit context wins over branch inference", async (t) => {
+test("when delivery names a ticket without interactive input, only agent work records the explicit ticket", async (t) => {
   // Arrange
   const fixture = await createFixture(t);
   execFileSync("git", [
@@ -292,7 +294,7 @@ test("when a prompt names a ticket on a Jira branch, explicit context wins over 
   ]);
 
   // Act
-  await fixture.emit("before_agent_start", "Review issue #134.");
+  await fixture.emit("before_agent_start", { prompt: "Review issue #134." });
   await fixture.emit("agent_start");
   fixture.at(1_010_000);
   await fixture.emit("agent_end");
@@ -300,10 +302,8 @@ test("when a prompt names a ticket on a Jira branch, explicit context wins over 
 
   // Assert
   const entries = await fixture.ledger.entries();
-  const agentEntries = entries.filter(
-    (entry) => entry.sourceKind === "agent_turn_elapsed",
-  );
-  const observed = agentEntries.map((entry) => ({
+  const observed = entries.map((entry) => ({
+    sourceKind: entry.sourceKind,
     branch:
       entry.gitContext?.head.kind === "branch"
         ? entry.gitContext.head.name
@@ -313,6 +313,7 @@ test("when a prompt names a ticket on a Jira branch, explicit context wins over 
   }));
   assert.deepEqual(observed, [
     {
+      sourceKind: "agent_turn_elapsed",
       branch: "OPS-7/cleanup",
       workItem: { kind: "issue", number: 134, source: "user_provided" },
       workItemAttribution: "explicit_prompt",
@@ -334,7 +335,7 @@ test("when a Jira branch is observed before the prompt, subsequent turns retain 
   await fixture.emit("session_start");
 
   // Act
-  await fixture.emit("before_agent_start");
+  await fixture.emit("before_agent_start", { prompt: "Continue the work." });
   await fixture.emit("agent_start");
   fixture.at(1_010_000);
   await fixture.emit("turn_end");
@@ -384,7 +385,7 @@ test("when a Git lookup finishes after a later observation arrives, intervals re
       return context;
     },
   });
-  await fixture.emit("before_agent_start");
+  await fixture.emit("before_agent_start", { prompt: "Continue the work." });
   await fixture.emit("agent_start");
   blockNext = true;
   const started = once(gate, "started");
@@ -454,7 +455,7 @@ test("when ambiguous branch metadata gains a verified PR, a continuing run adopt
     "-b",
     "APP-42-OPS-7",
   ]);
-  await fixture.emit("before_agent_start");
+  await fixture.emit("before_agent_start", { prompt: "Continue the work." });
   await fixture.emit("agent_start");
   fixture.at(1_010_000);
   await fixture.emit("turn_end");
@@ -523,7 +524,7 @@ test("when a prompt names multiple work items, a linked PR cannot override that 
   });
 
   // Act
-  await fixture.emit("before_agent_start", "Review PR #1 and PR #2.");
+  await fixture.emit("before_agent_start", { prompt: "Review PR #1 and PR #2." });
   await fixture.emit("agent_start");
   fixture.at(1_010_000);
   await fixture.emit("turn_end");
@@ -549,7 +550,9 @@ test("when the host switches its mutable manager before old callbacks finish, th
   // Arrange
   const fixture = await createFixture(t);
   await fixture.emit("session_start");
-  await fixture.emit("before_agent_start", "Review issue #134.");
+  const text = "Review issue #134.";
+  await fixture.emit("input", { source: "interactive", text });
+  await fixture.emit("before_agent_start", { prompt: text });
   await fixture.emit("agent_start");
   fixture.at(1_010_000);
   fixture.selectSession("next-session");
@@ -572,7 +575,7 @@ test("when the host switches its mutable manager before old callbacks finish, th
 test("when old turn callbacks arrive after manager replacement, AI intervals retain their original session owner", async (t) => {
   // Arrange
   const fixture = await createFixture(t);
-  await fixture.emit("before_agent_start");
+  await fixture.emit("before_agent_start", { prompt: "Continue the work." });
   await fixture.emit("agent_start");
   fixture.at(1_010_000);
   fixture.selectSession("next-session");
@@ -580,9 +583,10 @@ test("when old turn callbacks arrive after manager replacement, AI intervals ret
   // Act
   await fixture.emit("turn_end");
   await fixture.emit("agent_end");
+  fixture.at(1_018_000);
   await fixture.emit("session_switch");
   fixture.at(1_020_000);
-  await fixture.emit("before_agent_start");
+  await fixture.emit("before_agent_start", { prompt: "Continue the work." });
   await fixture.emit("agent_start");
   fixture.at(1_030_000);
   await fixture.emit("agent_end");
@@ -613,14 +617,14 @@ test("when old turn callbacks arrive after manager replacement, AI intervals ret
 test("when terminal events arrive before the host becomes idle, later prompts retain the observed run bounds", async (t) => {
   // Arrange
   const fixture = await createFixture(t);
-  await fixture.emit("before_agent_start");
+  await fixture.emit("before_agent_start", { prompt: "Continue the work." });
   await fixture.emit("agent_start");
 
   // Act
   fixture.at(1_010_000);
   await fixture.emit("agent_end");
   fixture.at(1_020_000);
-  await fixture.emit("before_agent_start");
+  await fixture.emit("before_agent_start", { prompt: "Continue the work." });
   await fixture.emit("agent_start");
   fixture.at(1_030_000);
   await fixture.emit("agent_end");
@@ -656,7 +660,7 @@ test("when cancellation replaces the session while a prompt is queued, the fresh
       return resolution;
     },
   });
-  await fixture.emit("before_agent_start");
+  await fixture.emit("before_agent_start", { prompt: "Continue the work." });
   await fixture.emit("agent_start");
   fixture.at(1_010_000);
   blockNextObservation = true;
@@ -665,14 +669,14 @@ test("when cancellation replaces the session while a prompt is queued, the fresh
   await blocked;
 
   // Act
-  const pendingPrompt = fixture.emit(
-    "before_agent_start",
-    "Review issue #134.",
-  );
+  const pendingInput = fixture.emit("input", {
+    source: "interactive",
+    text: "Review issue #134.",
+  });
   fixture.selectSession("next-session");
   const switched = fixture.emit("session_switch");
   signals.emit("release");
-  await Promise.all([pendingTurn, pendingPrompt, switched]);
+  await Promise.all([pendingTurn, pendingInput, switched]);
   await fixture.emit("session_shutdown");
 
   // Assert
