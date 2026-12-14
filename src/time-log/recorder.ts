@@ -29,14 +29,24 @@ type Settlement = {
   settledState: ProjectTimeState;
 };
 
-type AgentTurn = {
+export type TimeLogAttribution = {
   activity?: string;
   narrative?: ActivityNarrative;
   workItem?: WorkItem;
   workItemAttribution?: WorkItemAttribution;
   gitContext?: GitContext;
-  endAtMs: number;
-  sessionId: string;
+};
+
+type RepositoryLookup = Promise<GitRepository | undefined>;
+
+type HumanAnchor = {
+  repository: RepositoryLookup;
+  startAtMs: number;
+};
+
+type AgentInterval = {
+  attribution?: TimeLogAttribution;
+  repository: RepositoryLookup;
   startAtMs: number;
 };
 
@@ -49,80 +59,118 @@ export type OpenAgentInterval = {
 export class AutomaticTimeLogRecorder {
   private lastErrorMessage: string | undefined;
   private readonly ledger: TimeLogLedger;
-  private readonly repositoryLookups = new Map<
-    string,
-    Promise<GitRepository | undefined>
-  >();
+  private readonly repositoryLookups = new Map<string, RepositoryLookup>();
   private readonly sessionActivities = new Map<string, SessionActivity>();
 
   constructor(databasePath?: string, legacyJsonPath?: string) {
     this.ledger = new TimeLogLedger(databasePath, legacyJsonPath);
   }
 
-  recordPromptStart(
-    sessionId: string,
-    cwd: string,
-    promptAtMs: number,
-    activityLabel: string | undefined,
-    narrative: ActivityNarrative | undefined,
-    workItem?: WorkItem,
-    workItemAttribution?: WorkItemAttribution,
-    gitContext?: GitContext,
-  ): void {
-    const repository = this.repositoryFor(cwd);
-    const activity = this.sessionActivityFor(sessionId);
+  recordHumanPromptStart(sessionId: string, cwd: string, startAtMs: number): void {
+    this.sessionActivityFor(sessionId).humanAnchor = {
+      repository: this.repositoryFor(cwd),
+      startAtMs,
+    };
+  }
 
-    activity.setPromptStart(
-      repository,
-      promptAtMs,
-      activityLabel,
-      narrative,
-      workItem,
-      workItemAttribution,
-      gitContext,
+  recordHumanRepository(sessionId: string, cwd: string): void {
+    const anchor = this.sessionActivities.get(sessionId)?.humanAnchor;
+    if (anchor === undefined) return;
+
+    anchor.repository = this.repositoryFor(cwd);
+  }
+
+  recordSettlement(settlement: Settlement, notifyError: ErrorNotifier): void {
+    const { stateBeforeSettlement, settledState } = settlement;
+    if (
+      stateBeforeSettlement.activeStartAtMs === undefined ||
+      stateBeforeSettlement.activeUntilMs === undefined ||
+      settledState.activeMilliseconds <= stateBeforeSettlement.activeMilliseconds
+    ) {
+      return;
+    }
+
+    const activity = this.sessionActivityFor(settlement.sessionId);
+    const sourceStartedAtMs =
+      activity.humanAnchor?.startAtMs ?? stateBeforeSettlement.activeStartAtMs;
+    const repository =
+      activity.humanAnchor?.repository ?? this.repositoryFor(settlement.cwd);
+    this.enqueue(
+      activity,
+      () => this.humanEntry(settlement, repository, sourceStartedAtMs),
+      notifyError,
     );
   }
 
-  recordAgentStart(sessionId: string, startAtMs: number): void {
-    const activity = this.sessionActivityFor(sessionId);
-    if (activity.agentTurnStartAtMs !== undefined) return;
-
-    activity.agentTurnStartAtMs = startAtMs;
-    activity.agentRepository = activity.repository;
+  agentAttributionFor(sessionId: string): TimeLogAttribution | undefined {
+    return this.sessionActivities.get(sessionId)?.agentAttribution;
   }
+
+  recordAgentStart(
+    sessionId: string,
+    cwd: string,
+    startAtMs: number,
+    options?: { continuation?: boolean },
+  ): void {
+    const activity = this.sessionActivityFor(sessionId);
+    if (options?.continuation === true && activity.agentInterval !== undefined) {
+      return;
+    }
+
+    activity.agentInterval = {
+      attribution: activity.agentAttribution,
+      repository: this.repositoryFor(cwd),
+      startAtMs,
+    };
+  }
+
+  recordAgentActivity(
+    sessionId: string,
+    cwd: string,
+    atMs: number,
+    attribution: TimeLogAttribution,
+    notifyError: ErrorNotifier,
+  ): void {
+    const activity = this.sessionActivityFor(sessionId);
+    const interval = activity.agentInterval;
+    activity.agentAttribution = attribution;
+    if (interval === undefined) return;
+
+    const repository = this.repositoryFor(cwd);
+    if (
+      repository === interval.repository &&
+      sameAttribution(interval.attribution, attribution)
+    ) {
+      return;
+    }
+
+    if (atMs > interval.startAtMs) {
+      this.enqueue(
+        activity,
+        () => this.agentEntry(sessionId, interval, atMs),
+        notifyError,
+      );
+    }
+    activity.agentInterval = {
+      attribution,
+      repository,
+      startAtMs: Math.max(atMs, interval.startAtMs),
+    };
+  }
+
   async openAgentInterval(
     sessionId: string,
   ): Promise<OpenAgentInterval | undefined> {
-    const activity = this.sessionActivities.get(sessionId);
-    if (
-      activity === undefined ||
-      activity.agentTurnStartAtMs === undefined ||
-      activity.agentRepository === undefined
-    ) {
-      return undefined;
-    }
+    const interval = this.sessionActivities.get(sessionId)?.agentInterval;
+    if (interval === undefined) return undefined;
 
-    const repository = await activity.agentRepository;
+    const repository = await interval.repository;
     if (repository === undefined) return undefined;
 
     return {
       project: repository.project,
-      startAtMs: activity.agentTurnStartAtMs,
+      startAtMs: interval.startAtMs,
     };
-  }
-
-  recordSettlement(settlement: Settlement, notifyError: ErrorNotifier): void {
-    const activity = this.sessionActivityFor(settlement.sessionId);
-    const repository = activity.repository;
-    const sourceStartedAtMs = activity.startedAtMs;
-    activity.enqueue(
-      () => this.humanEntry(settlement, repository, sourceStartedAtMs),
-      (entry) => this.ledger.recordAutomatic(entry),
-      () => {
-        this.lastErrorMessage = undefined;
-      },
-      (error) => this.reportError(error, notifyError),
-    );
   }
 
   recordAgentTurnEnd(
@@ -131,50 +179,15 @@ export class AutomaticTimeLogRecorder {
     notifyError: ErrorNotifier,
   ): void {
     const activity = this.sessionActivities.get(sessionId);
-    if (activity === undefined || activity.agentTurnStartAtMs === undefined)
-      return;
+    if (activity === undefined || activity.agentInterval === undefined) return;
 
-    this.closeAgentTurn(
+    const interval = activity.agentInterval;
+    activity.agentInterval = undefined;
+    this.enqueue(
       activity,
-      {
-        endAtMs,
-        sessionId,
-        startAtMs: activity.agentTurnStartAtMs,
-      },
+      () => this.agentEntry(sessionId, interval, endAtMs),
       notifyError,
     );
-  }
-
-  recordActivityChange(
-    sessionId: string,
-    atMs: number,
-    activityLabel: string | undefined,
-    narrative: ActivityNarrative | undefined,
-    notifyError: ErrorNotifier,
-    workItem?: WorkItem,
-    workItemAttribution?: WorkItemAttribution,
-    gitContext?: GitContext,
-  ): void {
-    const activity = this.sessionActivities.get(sessionId);
-    if (activity === undefined) return;
-
-    const agentTurnStartAtMs = activity.agentTurnStartAtMs;
-    const agentRepository = activity.agentRepository;
-    if (agentTurnStartAtMs !== undefined) {
-      this.closeAgentTurn(
-        activity,
-        { endAtMs: atMs, sessionId, startAtMs: agentTurnStartAtMs },
-        notifyError,
-      );
-      activity.agentTurnStartAtMs = atMs;
-      activity.agentRepository = agentRepository;
-    }
-
-    activity.activity = activityLabel;
-    activity.narrative = narrative;
-    activity.workItem = workItem;
-    activity.workItemAttribution = workItemAttribution;
-    activity.gitContext = gitContext;
   }
 
   async drain(sessionId: string, notifyError: ErrorNotifier): Promise<void> {
@@ -218,35 +231,13 @@ export class AutomaticTimeLogRecorder {
     return this.ledger.projectNames();
   }
 
-  private closeAgentTurn(
+  private enqueue(
     activity: SessionActivity,
-    turn: AgentTurn,
+    createEntry: () => Promise<AutomaticTimeLogInput | undefined>,
     notifyError: ErrorNotifier,
   ): void {
-    const startAtMs = activity.agentTurnStartAtMs;
-    const agentRepository = activity.agentRepository;
-    const agentActivity = activity.activity;
-    const agentNarrative = activity.narrative;
-    const agentWorkItem = activity.workItem;
-    const agentWorkItemAttribution = activity.workItemAttribution;
-    const agentGitContext = activity.gitContext;
-    if (startAtMs === undefined) return;
-
-    activity.agentTurnStartAtMs = undefined;
-    activity.agentRepository = undefined;
-
     activity.enqueue(
-      () =>
-        this.agentEntry({
-          ...turn,
-          startAtMs,
-          repository: agentRepository,
-          activity: agentActivity,
-          narrative: agentNarrative,
-          workItem: agentWorkItem,
-          workItemAttribution: agentWorkItemAttribution,
-          gitContext: agentGitContext,
-        }),
+      createEntry,
       (entry) => this.ledger.recordAutomatic(entry),
       () => {
         this.lastErrorMessage = undefined;
@@ -257,72 +248,60 @@ export class AutomaticTimeLogRecorder {
 
   private async humanEntry(
     settlement: Settlement,
-    repository: Promise<GitRepository | undefined> | undefined,
-    sourceStartedAtMs: number | undefined,
+    repository: RepositoryLookup,
+    sourceStartedAtMs: number,
   ): Promise<AutomaticTimeLogInput | undefined> {
-    const stateBeforeSettlement = settlement.stateBeforeSettlement;
-    if (
-      stateBeforeSettlement.activeStartAtMs === undefined ||
-      stateBeforeSettlement.activeUntilMs === undefined
-    ) {
-      return undefined;
-    }
-
-    const resolvedRepository = await (repository ?? this.repositoryFor(settlement.cwd));
+    const resolvedRepository = await repository;
     if (resolvedRepository === undefined) return undefined;
 
-    const entry = createAutomaticTimeLogEntry({
+    const stateBeforeSettlement = settlement.stateBeforeSettlement;
+    return createAutomaticTimeLogEntry({
       nowMs: settlement.nowMs,
       repository: resolvedRepository,
       sessionId: settlement.sessionId,
-      sourceStartedAtMs: sourceStartedAtMs ?? stateBeforeSettlement.activeStartAtMs,
+      sourceStartedAtMs,
       activity: stateBeforeSettlement.activity,
       narrative: stateBeforeSettlement.narrative,
       workItem: stateBeforeSettlement.workItem,
       gitContext: stateBeforeSettlement.gitContext,
-      workItemAttribution:
-        stateBeforeSettlement.workItemAttribution
-        ?? (stateBeforeSettlement.workItem === undefined
-          ? "unassigned"
-          : "legacy_unknown"),
+      workItemAttribution: stateBeforeSettlement.workItemAttribution,
       activityStartedAtMs: stateBeforeSettlement.activityStartedAtMs,
       stateBeforeSettlement,
       settledState: settlement.settledState,
     });
-    if (entry === undefined) return undefined;
-
-    return entry;
   }
 
   private async agentEntry(
-    turn: AgentTurn & { repository?: Promise<GitRepository | undefined> },
+    sessionId: string,
+    interval: AgentInterval,
+    endAtMs: number,
   ): Promise<AutomaticTimeLogInput | undefined> {
-    if (turn.startAtMs >= turn.endAtMs) return undefined;
+    if (interval.startAtMs >= endAtMs) return undefined;
 
-    const repository = await (turn.repository ?? Promise.resolve(undefined));
+    const repository = await interval.repository;
     if (repository === undefined) return undefined;
 
-    const entry: AutomaticTimeLogInput = {
+    const { attribution, startAtMs } = interval;
+    const workItemAttribution =
+      attribution?.workItemAttribution
+      ?? (attribution?.workItem === undefined ? "unassigned" : "legacy_unknown");
+    return {
       sourceKind: "agent_turn_elapsed",
       project: repository.project,
       repositoryId: repository.repositoryId,
       ...(repository.repositoryIdentity === undefined
         ? {}
         : { repositoryIdentity: repository.repositoryIdentity }),
-      sessionId: turn.sessionId,
-      ...(turn.activity === undefined ? {} : { activity: turn.activity }),
-      ...(turn.narrative === undefined ? {} : { narrative: turn.narrative }),
-      ...(turn.workItem === undefined ? {} : { workItem: turn.workItem }),
-      ...(turn.gitContext === undefined ? {} : { gitContext: turn.gitContext }),
-      workItemAttribution:
-        turn.workItemAttribution
-        ?? (turn.workItem === undefined ? "unassigned" : "legacy_unknown"),
-      sourceKey: `${turn.sessionId}:${repository.repositoryId}:${turn.startAtMs}:agent:${turn.workItemAttribution ?? (turn.workItem === undefined ? "unassigned" : "legacy_unknown")}:${workItemKey(turn.workItem)}:${gitContextKey(turn.gitContext)}`,
-      startAtMs: turn.startAtMs,
-      endAtMs: turn.endAtMs,
+      sessionId,
+      ...(attribution?.activity === undefined ? {} : { activity: attribution.activity }),
+      ...(attribution?.narrative === undefined ? {} : { narrative: attribution.narrative }),
+      ...(attribution?.workItem === undefined ? {} : { workItem: attribution.workItem }),
+      ...(attribution?.gitContext === undefined ? {} : { gitContext: attribution.gitContext }),
+      workItemAttribution,
+      sourceKey: `${sessionId}:${repository.repositoryId}:${startAtMs}:agent:${workItemAttribution}:${workItemKey(attribution?.workItem)}:${gitContextKey(attribution?.gitContext)}`,
+      startAtMs,
+      endAtMs,
     };
-
-    return entry;
   }
 
   private sessionActivityFor(sessionId: string): SessionActivity {
@@ -342,7 +321,7 @@ export class AutomaticTimeLogRecorder {
     notifyError(message);
   }
 
-  repositoryFor(cwd: string): Promise<GitRepository | undefined> {
+  repositoryFor(cwd: string): RepositoryLookup {
     const cachedRepository = this.repositoryLookups.get(cwd);
     if (cachedRepository !== undefined) return cachedRepository;
 
@@ -360,38 +339,27 @@ export class AutomaticTimeLogRecorder {
   }
 }
 
+function sameAttribution(
+  previous: TimeLogAttribution | undefined,
+  next: TimeLogAttribution,
+): boolean {
+  return (
+    previous?.activity === next.activity &&
+    previous?.narrative?.text === next.narrative?.text &&
+    previous?.narrative?.source === next.narrative?.source &&
+    previous?.workItemAttribution === next.workItemAttribution &&
+    workItemKey(previous?.workItem) === workItemKey(next.workItem) &&
+    gitContextKey(previous?.gitContext) === gitContextKey(next.gitContext)
+  );
+}
+
 class SessionActivity {
   private readonly pendingEntries = new Map<string, AutomaticTimeLogInput>();
   private writeQueue: Promise<void> = Promise.resolve();
 
-  repository?: Promise<GitRepository | undefined>;
-  startedAtMs?: number;
-  agentTurnStartAtMs?: number;
-  agentRepository?: Promise<GitRepository | undefined>;
-  activity?: string;
-  narrative?: ActivityNarrative;
-
-  workItem?: WorkItem;
-  workItemAttribution?: WorkItemAttribution;
-  gitContext?: GitContext;
-
-  setPromptStart(
-    repository: Promise<GitRepository | undefined>,
-    startedAtMs: number,
-    activity: string | undefined,
-    narrative: ActivityNarrative | undefined,
-    workItem: WorkItem | undefined,
-    workItemAttribution: WorkItemAttribution | undefined,
-    gitContext: GitContext | undefined,
-  ): void {
-    this.repository = repository;
-    this.startedAtMs = startedAtMs;
-    this.activity = activity;
-    this.narrative = narrative;
-    this.workItem = workItem;
-    this.workItemAttribution = workItemAttribution;
-    this.gitContext = gitContext;
-  }
+  humanAnchor?: HumanAnchor;
+  agentAttribution?: TimeLogAttribution;
+  agentInterval?: AgentInterval;
 
   enqueue(
     createEntry: () => Promise<AutomaticTimeLogInput | undefined>,
