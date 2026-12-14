@@ -3,7 +3,7 @@ status: stable
 requirements:
   - id: top_level_human_activity
     title: Top-level human-active intervals
-    requirement: Record human_active intervals for prompt-driven collaboration in every top-level OMP session. Use observed session and repository identity and timing; derive activity from an unambiguous work item, never by calling a model or copying prompt text. Do not generate a narrative on the tracking path.
+    requirement: Start or renew human_active windows when an ordinary top-level interactive prompt is observed at submission, including a queued prompt later withdrawn. Capture the observed session, repository and time; do not start a second window at delivery or count automated prompts as human interaction. Derive activity from an unambiguous work item without calling a model, copying prompt text, or generating a narrative.
     rationale: Human-active evidence is useful collaboration context without claiming idle terminal, literal desk time, or paid duration.
   - id: activity_usage
     title: Local activity enrichment accounting
@@ -27,7 +27,7 @@ requirements:
     rationale: Downstream review tools need a stable, non-aggregated evidence contract without coupling to internal storage or silently assigning a task.
   - id: active_git_context
     title: Structured Git and work-item context
-    requirement: "Automatic entries optionally retain gitContext with an attached branch name or explicit detached HEAD and an opaque worktree identity. Head provenance is active_branch; worktree provenance is local_git. Preserve explicit GitHub issue/PR references and Jira keys from prompts or branches; optional authenticated GitHub metadata may assign a unique matching open PR with linked_pull_request provenance. Explicit prompt references win; ambiguous references remain unassigned. Carry work items only within unchanged Git context. An observed branch, worktree, or work-item transition creates a new segment in both evidence streams without rewriting prior entries. Parse, persist, import, and export all optional metadata; legacy entries remain valid. GitHub lookup must be optional, bounded, and cached, never a required request for every prompt."
+    requirement: "Automatic entries optionally retain gitContext with an attached branch name or explicit detached HEAD and an opaque worktree identity. Head provenance is active_branch; worktree provenance is local_git. Preserve explicit GitHub issue/PR references and Jira keys from prompts or branches; optional authenticated GitHub metadata may assign a unique matching open PR with linked_pull_request provenance. Explicit prompt references win; ambiguous references remain unassigned. Carry work items only within unchanged Git context. An observed Git transition segments both active clocks; a submitted work item applies to human evidence and a delivered work item applies to agent evidence. Never rewrite prior entries. Parse, persist, import, and export all optional metadata; legacy entries remain valid. GitHub lookup must be optional, bounded, and cached, never a required request for every prompt."
     rationale: Downstream consumers need structured workstream identity without inspecting private paths or guessing from narratives.
   - id: top_level_only
     title: Top-level sessions only
